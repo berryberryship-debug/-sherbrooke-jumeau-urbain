@@ -1,0 +1,74 @@
+{
+  "T_canopee": {
+    "axe": "T",
+    "fmt": "gdb",
+    "page": "https://www.donneesquebec.ca/recherche/dataset/canopee-des-six-rmr-du-quebec",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "sherbrooke"
+  },
+  "T_icu": {
+    "axe": "T",
+    "fmt": "shp",
+    "page": "https://ouvert.canada.ca/data/fr/dataset/533d0db2-399b-47a6-b397-0e6101e9a3a6",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "quebec"
+  },
+  "U_eccc_horaire": {
+    "axe": "U",
+    "fmt": "csv",
+    "page": "https://climat.meteo.gc.ca/climate_data/hourly_data_e.html?StationID=48371&wbdisable=true&Month=7&Day=14&Year=2021&timeframe=1&StartYear=1840&EndYear=2021&type=line&MeasTypeID=meantemp&time=LST",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "sherbrooke"
+  },
+  "tau_aeronet": {
+    "axe": "tau",
+    "fmt": "aeronet",
+    "page": "https://aeronet.gsfc.nasa.gov/newsitephotos/sherbrooke.html",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "sherbrooke"
+  },
+  "C_horaire": {
+    "axe": "C",
+    "fmt": "csv",
+    "page": "https://www.donneesquebec.ca/recherche/dataset/a80757bd-d442-4d3d-9269-11628330b727",
+    "url": "https://www.donneesquebec.ca/recherche/dataset/a80757bd-d442-4d3d-9269-11628330b727/resource/135146b7-fd4a-4564-b10b-b1ae94257889/download/rsqaq_continues_horaires_2024.csv",
+    "colonnes": [],
+    "station": null,
+    "portee": "quebec"
+  },
+  "C_iqa": {
+    "axe": "C",
+    "fmt": "xlsx",
+    "page": "https://donneesquebec.ca/recherche/dataset/rsqaq-donnees-horaires-indice-qualite-air",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "quebec"
+  },
+  "M_radiosonde": {
+    "axe": "M",
+    "fmt": "txt",
+    "page": "https://meteocentre.com/radiosonde/get_sounding.php?lang=en&region=qc&stn=71722&type=txt",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "quebec"
+  },
+  "R_lst_ecart": {
+    "axe": "R",
+    "fmt": "tif",
+    "page": "https://dq-prd-bucket1.s3.ca-central-1.amazonaws.com/inspq/EcartTemperatureRelatif2022_Ecoumene2021.tif",
+    "url": null,
+    "colonnes": [],
+    "station": null,
+    "portee": "quebec"
+  }
+}
