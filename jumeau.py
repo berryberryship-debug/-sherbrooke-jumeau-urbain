@@ -2,8 +2,9 @@
 """
 Module unifié du projet sherbrooke-jumeau-urbain.
 Commandes :
-  python3 jumeau.py decouvrir <nom_source>
-  python3 jumeau.py rapport
+  python3 src/jumeau.py decouvrir <nom_source>
+  python3 src/jumeau.py rapport
+  python3 src/jumeau.py v3
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import requests
@@ -172,8 +174,7 @@ def decouvrir(nom: str, cfg_path: Path = CFG_PATH) -> None:
         else:
             c["station_valeurs"] = []
             c["station"] = None
-        out_sher = Path(f"{nom}_sherbrooke.csv")
-        sher.to_csv(out_sher, index=False)
+        sher.to_csv(Path(f"{nom}_sherbrooke.csv"), index=False)
 
     with cfg_path.open("w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
@@ -183,7 +184,7 @@ def decouvrir(nom: str, cfg_path: Path = CFG_PATH) -> None:
     print(nom, "origine:", origine, "| date_fichier:", date_fichier)
 
 
-def valider(cfg: dict, df: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+def valider(cfg: dict[str, Any], df: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     if not cfg.get("colonnes"):
         raise Verdict("NON_VERIFIE: colonnes non relevées (lancer decouvrir)")
     manq = set(cfg["colonnes"]) - set(df.columns)
@@ -253,7 +254,7 @@ class Jumeau:
                     "date_fichier": date_fichier,
                 })
 
-    def etat(self, axe: str) -> dict:
+    def etat(self, axe: str) -> dict[str, Any]:
         if not self.data[axe]:
             return {"axe": axe, "statut": "ABSENT"}
         return {
@@ -262,11 +263,98 @@ class Jumeau:
             "sources": [(n, p, len(d)) for n, d, p in self.data[axe]],
         }
 
-    def rapport(self) -> dict:
+    def rapport(self) -> dict[str, Any]:
         return {
             "axes": [self.etat(a) for a in AXES],
             "journal": self.journal,
         }
+
+
+def _charger_modules_optionnels():
+    bloc27_cls = None
+    exec_rsqaq = None
+    try:
+        from src.bloc27_engine import Bloc27Engine as _B  # type: ignore
+        bloc27_cls = _B
+    except ImportError:
+        try:
+            from bloc27_engine import Bloc27Engine as _B  # type: ignore
+            bloc27_cls = _B
+        except ImportError:
+            pass
+
+    try:
+        from src.precursor_master_pipeline import executer_sur_csv_rsqaq as _E  # type: ignore
+        exec_rsqaq = _E
+    except ImportError:
+        try:
+            from precursor_master_pipeline import executer_sur_csv_rsqaq as _E  # type: ignore
+            exec_rsqaq = _E
+        except ImportError:
+            pass
+
+    return bloc27_cls, exec_rsqaq
+
+
+def run_v3(
+    cfg_path: str | Path = CFG_PATH,
+    rsqaq_csv: str | Path = "C_horaire_sherbrooke.csv",
+) -> dict[str, Any]:
+    cfg_file = Path(cfg_path)
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
+    par_axe: dict[str, list[dict[str, Any]]] = {a: [] for a in AXES}
+
+    for nom, meta in cfg.items():
+        axe = meta.get("axe")
+        if axe in par_axe:
+            par_axe[axe].append({
+                "source": nom,
+                "fmt": meta.get("fmt"),
+                "portee": meta.get("portee"),
+                "url_presente": bool(meta.get("url")),
+                "statut": meta.get("statut", "NON_VERIFIE"),
+            })
+
+    bloc27_cls, exec_rsqaq = _charger_modules_optionnels()
+    if exec_rsqaq is not None:
+        rsqaq_diag = exec_rsqaq(rsqaq_csv)
+    else:
+        csv_p = Path(rsqaq_csv)
+        rsqaq_diag = {
+            "statut": "ABSENT" if not csv_p.exists() else "NON_VERIFIE: precursor_master_pipeline indisponible",
+            "fichier": str(csv_p),
+        }
+
+    if bloc27_cls is not None:
+        bloc27_sample = bloc27_cls().simulate(28.0, 101325.0, 0.45, 40.0, 400.0, 20.0)
+    else:
+        bloc27_sample = {"statut": "NON_VERIFIE: bloc27_engine indisponible"}
+
+    axes_etat: dict[str, str] = {}
+    for axe in AXES:
+        entries = par_axe[axe]
+        if axe == "C" and rsqaq_diag.get("statut") == "OK":
+            axes_etat[axe] = "OK_SPECTRAL"
+        elif any(e["url_presente"] for e in entries):
+            axes_etat[axe] = "PRET_TELECHARGEMENT"
+        elif entries:
+            axes_etat[axe] = "INCOMPLET_OU_MANUEL"
+        else:
+            axes_etat[axe] = "ABSENT"
+
+    rapport_v3 = {
+        "version": "V3",
+        "axes_etat": axes_etat,
+        "sources_par_axe": par_axe,
+        "c_horaire_diagnostic": rsqaq_diag,
+        "bloc27_reference_exploratoire": bloc27_sample,
+    }
+
+    out_dir = Path("results")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / "audit_v3.json"
+    out_file.write_text(json.dumps(rapport_v3, indent=2, ensure_ascii=False), encoding="utf-8")
+    return rapport_v3
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -274,8 +362,10 @@ def main(argv: list[str] | None = None) -> None:
     cmd = args[0] if args else "rapport"
     if cmd == "decouvrir":
         if len(args) < 2:
-            sys.exit("Usage: python3 jumeau.py decouvrir <nom_source>")
+            sys.exit("Usage: python3 src/jumeau.py decouvrir <nom_source>")
         decouvrir(args[1])
+    elif cmd == "v3":
+        print(json.dumps(run_v3(), indent=2, ensure_ascii=False))
     else:
         j = Jumeau()
         j.charger_tout()
