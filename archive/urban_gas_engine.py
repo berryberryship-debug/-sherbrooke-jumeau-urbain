@@ -1,80 +1,37 @@
 #!/usr/bin/env python3
 """
-AXIOMS BASE LABS
-UrbanGasEngine — modèle phénoménologique de couplage urbain
-
+AXIOMS BASE LABS — UrbanGasEngine (v3)
+Module : Modélisation phénoménologique couplée statique/thermique
 Auteur : Xioranne Lessard
-Propriété : Axioms Base Labs
-
-Le moteur distingue :
-    1. accumulation de charge triboélectrique
-    2. champ électrique associé
-    3. densité d'énergie électrostatique
-    4. contribution thermique
-    5. contribution pollution/UV
-    6. observable composite du milieu
-
-IMPORTANT :
-Ce modèle est phénoménologique. Les coefficients doivent être
-calibrés expérimentalement avant toute interprétation physique
-quantitative.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import csv
 import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 
-EPSILON_0 = 8.854_187_8128e-12  # F/m
+EPSILON_0 = 8.854_187_8128e-12
+OUTPUT_DIR = Path("results")
 
 
-@dataclass(frozen=True)
-class UrbanState:
-    """
-    État instantané du milieu urbain.
-
-    N       : intensité/densité relative du trafic
-    delta_T : différence de température effective [K]
-    rho     : facteur relatif poussière/pollution [0..1]
-    U       : facteur relatif UV [0..1]
-    E_ext   : champ électrique externe [V/m]
-    """
-
-    N: float
-    delta_T: float
-    rho: float
-    U: float
-    E_ext: float
-
-    def validate(self) -> None:
-        if self.N < 0:
-            raise ValueError("N doit être >= 0.")
-        if self.rho < 0:
-            raise ValueError("rho doit être >= 0.")
-        if self.U < 0:
-            raise ValueError("U doit être >= 0.")
-        if not math.isfinite(self.delta_T):
-            raise ValueError("delta_T doit être fini.")
-        if not math.isfinite(self.E_ext):
-            raise ValueError("E_ext doit être fini.")
-
-
-@dataclass(frozen=True)
-class UrbanMeasurement:
+@dataclass
+class UrbanResult:
     time: float
     sigma: float
-    E_tribo: float
-    E_total: float
+    e_tribo: float
+    e_total: float
     energy_density: float
-    traffic_term: float
-    thermal_term: float
-    photo_term: float
-    observable: float
+    observable_s: float
 
 
 class UrbanGasEngine:
-
     def __init__(
         self,
         k1: float = 0.002,
@@ -83,139 +40,178 @@ class UrbanGasEngine:
         kappa: float = 0.05,
         lambda_decay: float = 0.02,
     ) -> None:
-        if k1 < 0:
-            raise ValueError("k1 doit être >= 0.")
-        if k2 < 0:
-            raise ValueError("k2 doit être >= 0.")
-        if alpha < 0:
-            raise ValueError("alpha doit être >= 0.")
+        if lambda_decay <= 0:
+            raise ValueError("lambda_decay doit être strictement positif.")
         if kappa < 0:
-            raise ValueError("kappa doit être >= 0.")
-        if lambda_decay < 0:
-            raise ValueError("lambda_decay doit être >= 0.")
+            raise ValueError("kappa doit être positif ou nul.")
 
         self.k1 = k1
         self.k2 = k2
         self.alpha = alpha
         self.kappa = kappa
         self.lambda_decay = lambda_decay
-
-        # Charge surfacique effective [C/m²]
         self.sigma = 0.0
 
-    def update_tribo_charge(
+    def get_stationary_sigma(self, N: float, rho: float) -> float:
+        """Calcule sigma_inf = kappa * N * rho / lambda_decay."""
+        return self.kappa * N * rho / self.lambda_decay
+
+    def update(
         self,
         N: float,
         rho: float,
+        E_ext: float,
+        delta_T: float,
+        U: float,
         dt: float = 1.0,
-    ) -> float:
-        """Intégration Euler explicite : dσ/dt = κ N ρ - λσ."""
+        time: float = 0.0,
+    ) -> UrbanResult:
         if dt <= 0:
-            raise ValueError("dt doit être > 0.")
+            raise ValueError("dt doit être strictement positif.")
 
-        generation = self.kappa * N * rho
-        dissipation = self.lambda_decay * self.sigma
-        self.sigma += (generation - dissipation) * dt
-        return self.sigma
+        sigma_inf = self.get_stationary_sigma(N, rho)
 
-    def compute_tribo_field(self) -> float:
-        """Approximation idéalisée : E_tribo = σ / ε₀."""
-        return self.sigma / EPSILON_0
+        # Solution analytique exacte de :
+        # d_sigma/dt = kappa * N * rho - lambda_decay * sigma
+        relaxation = 1.0 - math.exp(-self.lambda_decay * dt)
+        self.sigma += (sigma_inf - self.sigma) * relaxation
 
-    def compute_energy_density(self, E_total: float) -> float:
-        """Densité d'énergie électrostatique u = 1/2 ε₀ E² [J/m³]."""
-        return 0.5 * EPSILON_0 * E_total**2
+        e_tribo = self.sigma / EPSILON_0
+        e_total = E_ext + e_tribo
+        energy_density = 0.5 * EPSILON_0 * e_total**2
 
-    def compute_environment_terms(
-        self,
-        state: UrbanState,
-    ) -> tuple[float, float, float]:
-        traffic_term = self.k1 * state.N**2
-        thermal_term = self.k2 * state.delta_T
-        photo_term = state.rho * state.U
-        return traffic_term, thermal_term, photo_term
+        env_factor = self.k1 * N**2 + self.k2 * delta_T + rho * U
+        observable_s = self.alpha * env_factor * energy_density
 
-    def compute_observable(self, state: UrbanState) -> float:
-        traffic, thermal, photo = self.compute_environment_terms(state)
-        E_tribo = self.compute_tribo_field()
-        E_total = state.E_ext + E_tribo
-        energy_density = self.compute_energy_density(E_total)
-        return self.alpha * (traffic + thermal + photo) * energy_density
-
-    def measure(
-        self,
-        state: UrbanState,
-        time: float,
-    ) -> UrbanMeasurement:
-        state.validate()
-        traffic, thermal, photo = self.compute_environment_terms(state)
-        E_tribo = self.compute_tribo_field()
-        E_total = state.E_ext + E_tribo
-        energy_density = self.compute_energy_density(E_total)
-        observable = self.alpha * (traffic + thermal + photo) * energy_density
-
-        return UrbanMeasurement(
+        return UrbanResult(
             time=time,
             sigma=self.sigma,
-            E_tribo=E_tribo,
-            E_total=E_total,
+            e_tribo=e_tribo,
+            e_total=e_total,
             energy_density=energy_density,
-            traffic_term=traffic,
-            thermal_term=thermal,
-            photo_term=photo,
-            observable=observable,
+            observable_s=observable_s,
         )
 
 
 def run_simulation(
-    duration: float = 10.0,
+    duration_sec: float = 60.0,
     dt: float = 1.0,
-) -> list[UrbanMeasurement]:
-    state = UrbanState(
-        N=75.0,
-        delta_T=8.5,
-        rho=0.6,
-        U=0.9,
-        E_ext=150.0,
-    )
+) -> tuple[list[UrbanResult], float, Path]:
+    if duration_sec <= 0:
+        raise ValueError("duration_sec doit être positif.")
+    if dt <= 0:
+        raise ValueError("dt doit être strictement positif.")
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     engine = UrbanGasEngine()
-    results: list[UrbanMeasurement] = []
-    time = 0.0
 
-    while time <= duration + 1e-12:
-        engine.update_tribo_charge(N=state.N, rho=state.rho, dt=dt)
-        results.append(engine.measure(state=state, time=time))
-        time += dt
+    inputs = {
+        "N": 75.0,
+        "delta_T": 8.5,
+        "rho": 0.6,
+        "U": 0.9,
+        "E_ext": 150.0,
+    }
 
-    return results
+    target_sigma = engine.get_stationary_sigma(inputs["N"], inputs["rho"])
+    print(f"Convergence attendue vers Sigma théorique = {target_sigma:.2f} C/m²")
+
+    n_steps = int(duration_sec / dt)
+    history = [
+        engine.update(**inputs, dt=dt, time=i * dt)
+        for i in range(n_steps)
+    ]
+
+    csv_path = OUTPUT_DIR / "urban_gas_results.csv"
+    fieldnames = list(asdict(history[0]).keys())
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in history:
+            writer.writerow(asdict(row))
+
+    return history, target_sigma, csv_path
 
 
-def print_results(results: list[UrbanMeasurement]) -> None:
-    header = (
-        f"{'t [s]':>7} | "
-        f"{'σ [C/m²]':>14} | "
-        f"{'Etribo [V/m]':>16} | "
-        f"{'Etotal [V/m]':>16} | "
-        f"{'u [J/m³]':>14} | "
-        f"{'S':>14}"
+def plot_results(
+    history: list[UrbanResult],
+    target_sigma: float,
+) -> Path:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    times = [r.time for r in history]
+    sigmas = [r.sigma for r in history]
+    observables = [r.observable_s for r in history]
+
+    fig, ax1 = plt.subplots(figsize=(10, 6))
+
+    line1 = ax1.plot(
+        times,
+        sigmas,
+        color="tab:blue",
+        linewidth=2,
+        label="Charge Sigma",
+    )[0]
+
+    line2 = ax1.axhline(
+        target_sigma,
+        color="gray",
+        linestyle=":",
+        label=f"Asymptote théorique ({target_sigma:.2f})",
     )
-    print(header)
-    print("-" * len(header))
 
-    for r in results:
-        print(
-            f"{r.time:7.2f} | "
-            f"{r.sigma:14.6e} | "
-            f"{r.E_tribo:16.6e} | "
-            f"{r.E_total:16.6e} | "
-            f"{r.energy_density:14.6e} | "
-            f"{r.observable:14.6e}"
-        )
+    ax1.set_xlabel("Temps (s)")
+    ax1.set_ylabel("Charge Sigma (C/m²)", color="tab:blue")
+    ax1.tick_params(axis="y", labelcolor="tab:blue")
+    ax1.grid(True, alpha=0.3)
+
+    ax2 = ax1.twinx()
+
+    line3 = ax2.plot(
+        times,
+        observables,
+        color="tab:red",
+        linestyle="--",
+        linewidth=2,
+        label="Signature S",
+    )[0]
+
+    ax2.set_ylabel("Observable S", color="tab:red")
+    ax2.tick_params(axis="y", labelcolor="tab:red")
+
+    ax1.legend(
+        [line1, line2, line3],
+        [
+            "Charge Sigma",
+            f"Asymptote théorique ({target_sigma:.2f})",
+            "Signature S",
+        ],
+        loc="upper left",
+    )
+
+    fig.suptitle("Évolution du couplage électrostatique urbain")
+    fig.tight_layout()
+
+    png_path = OUTPUT_DIR / "urban_analysis.png"
+    fig.savefig(png_path, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+    return png_path
 
 
 def main() -> None:
-    results = run_simulation(duration=10.0, dt=1.0)
-    print_results(results)
+    history, target_sigma, csv_path = run_simulation(duration_sec=60.0, dt=1.0)
+    png_path = plot_results(history, target_sigma)
+
+    print("\nSimulation terminée. Dernières mesures :")
+    for r in history[-5:]:
+        print(
+            f"t={r.time:5.1f} s | sigma={r.sigma:7.3f} C/m² | "
+            f"E_tribo={r.e_tribo:.3e} V/m | S={r.observable_s:.3e}"
+        )
+
+    print(f"\nCSV exporté    : {csv_path}")
+    print(f"Figure exportée : {png_path}")
 
 
 if __name__ == "__main__":
