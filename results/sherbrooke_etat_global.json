@@ -1,0 +1,32 @@
+{
+    "timestamp": 1798397987.141241,
+    "meteo": {
+        "humidite_relative": 0.78,
+        "temperature_c": 22.5,
+        "champ_electrique_v_m": 130.0
+    },
+    "metabolisme": {
+        "densite_circulation": 0.65,
+        "temperature_asphalte_c": 34.0
+    },
+    "phenomenologie": {
+        "indice_bien_etre": -0.1,
+        "entropie_spatiale_shannon": 0.9682815314305222,
+        "decalage_precurseur_m": NaN
+    },
+    "stabilite": {
+        "N2_s-2": 0.0001861120867970207,
+        "H_mix_m": 610.0
+    },
+    "ions": {
+        "n_light_rue": 54.61508017516448,
+        "n_light_canopee": 71.62770420288201,
+        "n_heavy_rue": 8191.947072530119,
+        "n_heavy_canopee": 8173.710385650559
+    },
+    "dynamique_fluide": {
+        "vitesse_vent_max_m_s": 1.5000000000023266,
+        "force_ehd_moyenne_N_m3": 8.90467140783621e-11,
+        "charge_espace_max_C_m3": 1.9377200320651964e-12
+    }
+}
