@@ -6,25 +6,36 @@
 SHERBROOKE — PHASE FIELD SIMULATION
 ===================================
 
-Simulation comparative de trois champs spatiaux :
+Simulation comparative de neuf configurations :
 
-1. Bruit OU       : processus d'Ornstein-Uhlenbeck spatial
-2. Impulsion sech : profil hyperbolique secant
-3. KINK tanh      : profil de transition hyperbolique tangent
+    3 champs :
+        - Bruit OU
+        - Impulsion sech
+        - KINK tanh
 
-Pour chaque v_phase :
-- génération du champ spatial ;
-- calcul de la longueur de corrélation ;
-- calcul de l'entropie spatiale normalisée ;
-- export des résultats CSV.
+    3 valeurs :
+        - v_phase = 1
+        - v_phase = 10
+        - v_phase = 50
 
-Les lois d'échelle initiales sont calibrées sur les tendances
-du tableau de référence fourni. Elles constituent des paramètres
-phénoménologiques, pas des lois physiques établies.
+OBJECTIFS
+---------
+1. Générer les trois familles de champs.
+2. Calculer leur autocorrélation selon une méthode commune.
+3. Calculer leur entropie spatiale selon une méthode commune.
+4. Réaliser plusieurs simulations pour chaque configuration.
+5. Quantifier la variabilité numérique.
+6. Exporter les résultats et les métadonnées.
 
-Dépendances :
-    numpy
-    pandas
+IMPORTANT
+---------
+Les coefficients d'échelle initiaux sont conservés comme
+paramètres phénoménologiques.
+
+Les résultats de référence ne sont pas injectés dans les
+résultats simulés.
+
+Le modèle ne prétend pas reproduire des mesures physiques.
 """
 
 from __future__ import annotations
@@ -37,33 +48,40 @@ import pandas as pd
 
 
 # ============================================================
-# 1. CONFIGURATION
+# 1. CONFIGURATION GÉNÉRALE
 # ============================================================
 
 SEED = 42
 
 V_PHASES = (1.0, 10.0, 50.0)
 
+FIELD_TYPES = (
+    "Bruit OU",
+    "Impulsion sech",
+    "KINK tanh",
+)
+
 N_POINTS = 4096
+
 X_MIN = -100.0
 X_MAX = 100.0
 
-N_REALISATIONS_OU = 64
+N_REALISATIONS = 64
 
 OUTPUT_DIR = Path("results")
-OUTPUT_CSV = OUTPUT_DIR / "phase_field_simulation.csv"
-OUTPUT_JSON = OUTPUT_DIR / "phase_field_metadata.json"
+
+OUTPUT_CSV = (
+    OUTPUT_DIR / "phase_field_simulation.csv"
+)
+
+OUTPUT_JSON = (
+    OUTPUT_DIR / "phase_field_metadata.json"
+)
 
 
 # ============================================================
 # 2. PARAMÈTRES PHÉNOMÉNOLOGIQUES
 # ============================================================
-
-# Régression initiale des longueurs de corrélation
-# de référence en fonction de sqrt(v_phase).
-#
-# Ces coefficients servent à initialiser les échelles
-# spatiales du modèle. Ils ne constituent pas une validation.
 
 OU_SCALE_INTERCEPT = 0.20426647
 OU_SCALE_SLOPE = 0.36384536
@@ -74,29 +92,61 @@ SECH_SCALE_SLOPE = 0.37262859
 KINK_SCALE_INTERCEPT = 21.6675566
 KINK_SCALE_SLOPE = 0.01756647
 
-# Paramètres du processus OU
 OU_AMPLITUDE = 1.0
-
-# Paramètres des profils déterministes
 SECH_AMPLITUDE = 1.0
 KINK_AMPLITUDE = 1.0
 
 
 # ============================================================
-# 3. GRILLE SPATIALE
+# 3. VALIDATION DES PARAMÈTRES
+# ============================================================
+
+def valider_configuration() -> None:
+
+    if N_POINTS < 128:
+        raise ValueError(
+            "N_POINTS doit être supérieur ou égal à 128."
+        )
+
+    if N_REALISATIONS < 2:
+        raise ValueError(
+            "N_REALISATIONS doit être supérieur ou égal à 2."
+        )
+
+    if X_MAX <= X_MIN:
+        raise ValueError(
+            "Le domaine spatial est invalide."
+        )
+
+    if any(v <= 0 for v in V_PHASES):
+        raise ValueError(
+            "Les valeurs de v_phase doivent être positives."
+        )
+
+
+# ============================================================
+# 4. GRILLE SPATIALE
 # ============================================================
 
 def construire_grille():
-    x = np.linspace(X_MIN, X_MAX, N_POINTS)
+
+    x = np.linspace(
+        X_MIN,
+        X_MAX,
+        N_POINTS,
+    )
+
     dx = float(x[1] - x[0])
+
     return x, dx
 
 
 # ============================================================
-# 4. ÉCHELLES SPATIALES
+# 5. ÉCHELLES SPATIALES
 # ============================================================
 
 def echelle_ou(v_phase: float) -> float:
+
     return (
         OU_SCALE_INTERCEPT
         + OU_SCALE_SLOPE * np.sqrt(v_phase)
@@ -104,6 +154,7 @@ def echelle_ou(v_phase: float) -> float:
 
 
 def echelle_sech(v_phase: float) -> float:
+
     return (
         SECH_SCALE_INTERCEPT
         + SECH_SCALE_SLOPE * np.sqrt(v_phase)
@@ -111,6 +162,7 @@ def echelle_sech(v_phase: float) -> float:
 
 
 def echelle_kink(v_phase: float) -> float:
+
     return (
         KINK_SCALE_INTERCEPT
         + KINK_SCALE_SLOPE * np.sqrt(v_phase)
@@ -118,7 +170,7 @@ def echelle_kink(v_phase: float) -> float:
 
 
 # ============================================================
-# 5. BRUIT ORNSTEIN-UHLENBECK SPATIAL
+# 6. BRUIT ORNSTEIN-UHLENBECK
 # ============================================================
 
 def generer_bruit_ou(
@@ -130,24 +182,33 @@ def generer_bruit_ou(
     dx = float(x[1] - x[0])
 
     if correlation_length <= 0:
-        raise ValueError("La longueur OU doit être positive.")
+        raise ValueError(
+            "La longueur OU doit être positive."
+        )
 
-    # Processus OU spatial discrétisé :
-    #
-    # X(i+1) = a X(i) + sqrt(1-a²) epsilon(i)
-    #
-    # avec a = exp(-dx / ell).
+    a = np.exp(
+        -dx / correlation_length
+    )
 
-    a = np.exp(-dx / correlation_length)
+    facteur = np.sqrt(
+        max(0.0, 1.0 - a * a)
+    )
 
-    bruit = rng.normal(0.0, 1.0, len(x))
+    bruit = rng.normal(
+        0.0,
+        1.0,
+        len(x),
+    )
 
-    champ = np.zeros(len(x), dtype=float)
+    champ = np.zeros(
+        len(x),
+        dtype=float,
+    )
+
     champ[0] = bruit[0]
 
-    facteur = np.sqrt(max(0.0, 1.0 - a * a))
-
     for i in range(1, len(x)):
+
         champ[i] = (
             a * champ[i - 1]
             + facteur * bruit[i]
@@ -164,7 +225,7 @@ def generer_bruit_ou(
 
 
 # ============================================================
-# 6. IMPULSION SECH
+# 7. IMPULSION SECH
 # ============================================================
 
 def generer_impulsion_sech(
@@ -173,21 +234,25 @@ def generer_impulsion_sech(
 ) -> np.ndarray:
 
     if scale <= 0:
-        raise ValueError("L'échelle sech doit être positive.")
+        raise ValueError(
+            "L'échelle sech doit être positive."
+        )
 
     xi = x / scale
 
-    # sech(x) = 1 / cosh(x)
-    # Forme numériquement stable.
-
-    champ = 2.0 * np.exp(-np.abs(xi))
-    champ /= (1.0 + np.exp(-2.0 * np.abs(xi)))
+    champ = (
+        2.0 * np.exp(-np.abs(xi))
+        / (
+            1.0
+            + np.exp(-2.0 * np.abs(xi))
+        )
+    )
 
     return SECH_AMPLITUDE * champ
 
 
 # ============================================================
-# 7. KINK TANH
+# 8. KINK TANH
 # ============================================================
 
 def generer_kink_tanh(
@@ -196,42 +261,63 @@ def generer_kink_tanh(
 ) -> np.ndarray:
 
     if scale <= 0:
-        raise ValueError("L'échelle KINK doit être positive.")
+        raise ValueError(
+            "L'échelle KINK doit être positive."
+        )
 
-    return KINK_AMPLITUDE * np.tanh(x / scale)
+    return (
+        KINK_AMPLITUDE
+        * np.tanh(x / scale)
+    )
 
 
 # ============================================================
-# 8. AUTOCORRÉLATION PAR FFT
+# 9. AUTOCORRÉLATION COMMUNE
 # ============================================================
 
 def autocorrelation_fft(
     signal: np.ndarray,
 ) -> np.ndarray:
 
-    signal = np.asarray(signal, dtype=float)
+    signal = np.asarray(
+        signal,
+        dtype=float,
+    )
+
     signal = signal - np.mean(signal)
 
     n = len(signal)
 
-    variance = np.dot(signal, signal) / n
+    variance = np.dot(
+        signal,
+        signal,
+    ) / n
 
     if variance <= 1e-15:
         raise ValueError(
-            "Autocorrélation impossible : variance nulle."
+            "Variance insuffisante pour calculer "
+            "l'autocorrélation."
         )
 
-    n_fft = 1 << (2 * n - 1).bit_length()
+    n_fft = 1 << (
+        2 * n - 1
+    ).bit_length()
 
-    spectre = np.fft.rfft(signal, n=n_fft)
+    spectre = np.fft.rfft(
+        signal,
+        n=n_fft,
+    )
 
     correlation = np.fft.irfft(
         spectre * np.conjugate(spectre),
         n=n_fft,
     )[:n]
 
-    # Correction du nombre de paires disponibles.
-    correlation /= np.arange(n, 0, -1)
+    correlation /= np.arange(
+        n,
+        0,
+        -1,
+    )
 
     correlation /= correlation[0]
 
@@ -239,7 +325,7 @@ def autocorrelation_fft(
 
 
 # ============================================================
-# 9. LONGUEUR DE CORRÉLATION
+# 10. LONGUEUR DE CORRÉLATION
 # ============================================================
 
 def calculer_longueur_correlation(
@@ -247,11 +333,15 @@ def calculer_longueur_correlation(
     dx: float,
 ) -> float:
 
-    correlation = autocorrelation_fft(signal)
+    correlation = autocorrelation_fft(
+        signal
+    )
 
     seuil = np.exp(-1.0)
 
-    indices = np.where(correlation <= seuil)[0]
+    indices = np.where(
+        correlation <= seuil
+    )[0]
 
     if len(indices) == 0:
         return float("nan")
@@ -264,53 +354,99 @@ def calculer_longueur_correlation(
     y0 = correlation[i - 1]
     y1 = correlation[i]
 
-    if abs(y1 - y0) < 1e-15:
+    difference = y1 - y0
+
+    if abs(difference) < 1e-15:
         fraction = 0.0
     else:
-        fraction = (seuil - y0) / (y1 - y0)
+        fraction = (
+            (seuil - y0) / difference
+        )
 
-    fraction = float(np.clip(fraction, 0.0, 1.0))
+    fraction = float(
+        np.clip(fraction, 0.0, 1.0)
+    )
 
-    return float((i - 1 + fraction) * dx)
+    return float(
+        (i - 1 + fraction) * dx
+    )
 
 
 # ============================================================
-# 10. ENTROPIE SPATIALE NORMALISÉE
+# 11. ENTROPIE SPATIALE NORMALISÉE
 # ============================================================
 
 def calculer_entropie_spatiale(
     signal: np.ndarray,
 ) -> float:
 
+    signal = np.asarray(
+        signal,
+        dtype=float,
+    )
+
     energie = np.abs(signal) ** 2
 
-    energie_totale = float(np.sum(energie))
+    energie_totale = float(
+        np.sum(energie)
+    )
 
     if energie_totale <= 1e-15:
         raise ValueError(
-            "Entropie impossible : énergie totale nulle."
+            "Énergie totale insuffisante."
         )
 
-    probabilites = energie / energie_totale
+    probabilites = (
+        energie / energie_totale
+    )
 
     probabilites = probabilites[
         probabilites > 0
     ]
 
     entropie = -np.sum(
-        probabilites * np.log(probabilites)
+        probabilites
+        * np.log(probabilites)
     )
 
-    entropie_max = np.log(len(signal))
+    entropie_max = np.log(
+        len(signal)
+    )
 
-    if entropie_max <= 0:
-        raise ValueError("Nombre de points insuffisant.")
-
-    return float(entropie / entropie_max)
+    return float(
+        entropie / entropie_max
+    )
 
 
 # ============================================================
-# 11. SIMULATION D'UN BRUIT OU
+# 12. ANALYSE COMMUNE D'UN CHAMP
+# ============================================================
+
+def analyser_champ(
+    champ: np.ndarray,
+    dx: float,
+) -> dict:
+
+    # Même signal d'entrée pour les deux métriques.
+    # Aucun passage au gradient pour le KINK.
+
+    longueur = calculer_longueur_correlation(
+        champ,
+        dx,
+    )
+
+    entropie = calculer_entropie_spatiale(
+        champ,
+    )
+
+    return {
+        "correlation_length": longueur,
+        "normalized_spatial_entropy": entropie,
+    }
+
+
+# ============================================================
+# 13. SIMULATION ENSEMBLE — BRUIT OU
 # ============================================================
 
 def simuler_ou(
@@ -318,135 +454,194 @@ def simuler_ou(
     dx: float,
     v_phase: float,
     rng: np.random.Generator,
-) -> dict:
+) -> list[dict]:
 
-    ell = echelle_ou(v_phase)
+    scale = echelle_ou(
+        v_phase
+    )
 
-    longueurs = []
-    entropies = []
+    resultats = []
 
-    for _ in range(N_REALISATIONS_OU):
+    for _ in range(N_REALISATIONS):
 
         champ = generer_bruit_ou(
-            x=x,
-            correlation_length=ell,
-            rng=rng,
+            x,
+            scale,
+            rng,
         )
 
-        longueur = calculer_longueur_correlation(
+        mesures = analyser_champ(
             champ,
             dx,
         )
 
-        entropie = calculer_entropie_spatiale(
-            champ,
+        mesures["scale_parameter"] = scale
+
+        resultats.append(
+            mesures
         )
 
-        if np.isfinite(longueur):
-            longueurs.append(longueur)
-
-        entropies.append(entropie)
-
-    return {
-        "correlation_length": float(
-            np.mean(longueurs)
-        ),
-        "normalized_spatial_entropy": float(
-            np.mean(entropies)
-        ),
-        "scale_parameter": float(ell),
-        "realisations": N_REALISATIONS_OU,
-    }
+    return resultats
 
 
 # ============================================================
-# 12. SIMULATION DE L'IMPULSION SECH
+# 14. SIMULATION ENSEMBLE — IMPULSION SECH
 # ============================================================
 
 def simuler_sech(
     x: np.ndarray,
     dx: float,
     v_phase: float,
-) -> dict:
+    rng: np.random.Generator,
+) -> list[dict]:
 
-    scale = echelle_sech(v_phase)
-
-    champ = generer_impulsion_sech(
-        x,
-        scale,
+    scale = echelle_sech(
+        v_phase
     )
 
-    longueur = calculer_longueur_correlation(
-        champ,
-        dx,
-    )
+    resultats = []
 
-    entropie = calculer_entropie_spatiale(
-        champ,
-    )
+    for _ in range(N_REALISATIONS):
 
-    return {
-        "correlation_length": longueur,
-        "normalized_spatial_entropy": entropie,
-        "scale_parameter": float(scale),
-        "realisations": 1,
-    }
+        # Petite translation aléatoire pour explorer
+        # les positions du profil sur le domaine.
+        centre = rng.uniform(
+            -0.5 * scale,
+            0.5 * scale,
+        )
+
+        champ = generer_impulsion_sech(
+            x - centre,
+            scale,
+        )
+
+        mesures = analyser_champ(
+            champ,
+            dx,
+        )
+
+        mesures["scale_parameter"] = scale
+
+        resultats.append(
+            mesures
+        )
+
+    return resultats
 
 
 # ============================================================
-# 13. SIMULATION DU KINK TANH
+# 15. SIMULATION ENSEMBLE — KINK TANH
 # ============================================================
 
 def simuler_kink(
     x: np.ndarray,
     dx: float,
     v_phase: float,
+    rng: np.random.Generator,
+) -> list[dict]:
+
+    scale = echelle_kink(
+        v_phase
+    )
+
+    resultats = []
+
+    for _ in range(N_REALISATIONS):
+
+        centre = rng.uniform(
+            -0.5 * scale,
+            0.5 * scale,
+        )
+
+        champ = generer_kink_tanh(
+            x - centre,
+            scale,
+        )
+
+        mesures = analyser_champ(
+            champ,
+            dx,
+        )
+
+        mesures["scale_parameter"] = scale
+
+        resultats.append(
+            mesures
+        )
+
+    return resultats
+
+
+# ============================================================
+# 16. AGRÉGATION STATISTIQUE
+# ============================================================
+
+def agreger_resultats(
+    resultats: list[dict],
+    v_phase: float,
+    field_type: str,
 ) -> dict:
 
-    scale = echelle_kink(v_phase)
-
-    champ = generer_kink_tanh(
-        x,
-        scale,
-    )
-
-    # Le gradient caractérise la zone de transition
-    # du kink pour l'analyse de corrélation.
-
-    gradient = np.gradient(
-        champ,
-        dx,
-    )
-
-    longueur = calculer_longueur_correlation(
-        gradient,
-        dx,
-    )
-
-    # L'entropie est calculée sur le champ tanh lui-même.
-    entropie = calculer_entropie_spatiale(
-        champ,
+    df = pd.DataFrame(
+        resultats
     )
 
     return {
-        "correlation_length": longueur,
-        "normalized_spatial_entropy": entropie,
-        "scale_parameter": float(scale),
-        "realisations": 1,
+        "v_phase": float(v_phase),
+
+        "field_type": field_type,
+
+        "correlation_length": float(
+            df["correlation_length"].mean()
+        ),
+
+        "correlation_length_std": float(
+            df["correlation_length"].std(ddof=1)
+        ),
+
+        "normalized_spatial_entropy": float(
+            df["normalized_spatial_entropy"].mean()
+        ),
+
+        "normalized_spatial_entropy_std": float(
+            df["normalized_spatial_entropy"].std(ddof=1)
+        ),
+
+        "scale_parameter": float(
+            df["scale_parameter"].mean()
+        ),
+
+        "nombre_realisations": len(df),
     }
 
 
 # ============================================================
-# 14. EXÉCUTION COMPARATIVE
+# 17. EXÉCUTION DES NEUF CONFIGURATIONS
 # ============================================================
 
 def executer_simulation() -> pd.DataFrame:
 
-    rng = np.random.default_rng(SEED)
+    valider_configuration()
+
+    rng = np.random.default_rng(
+        SEED
+    )
 
     x, dx = construire_grille()
 
-    resultats = []
+    resultats_globaux = []
+
+    generateurs = {
+        "Bruit OU": simuler_ou,
+        "Impulsion sech": simuler_sech,
+        "KINK tanh": simuler_kink,
+    }
+
+    print("=" * 70)
+    print(
+        "SHERBROOKE — SIMULATION COMPARATIVE DES CHAMPS"
+    )
+    print("=" * 70)
 
     for v_phase in V_PHASES:
 
@@ -454,63 +649,51 @@ def executer_simulation() -> pd.DataFrame:
             f"\nSimulation v_phase = {v_phase}"
         )
 
-        simulations = [
-            (
-                "Bruit OU",
-                simuler_ou(
-                    x,
-                    dx,
-                    v_phase,
-                    rng,
-                ),
-            ),
-            (
-                "Impulsion sech",
-                simuler_sech(
-                    x,
-                    dx,
-                    v_phase,
-                ),
-            ),
-            (
-                "KINK tanh",
-                simuler_kink(
-                    x,
-                    dx,
-                    v_phase,
-                ),
-            ),
-        ]
+        for field_type in FIELD_TYPES:
 
-        for field_type, resultat in simulations:
+            mesures = generateurs[
+                field_type
+            ](
+                x,
+                dx,
+                v_phase,
+                rng,
+            )
 
-            ligne = {
-                "v_phase": float(v_phase),
-                "field_type": field_type,
-                "correlation_length": resultat[
-                    "correlation_length"
-                ],
-                "normalized_spatial_entropy": resultat[
-                    "normalized_spatial_entropy"
-                ],
-            }
+            resultat = agreger_resultats(
+                mesures,
+                v_phase,
+                field_type,
+            )
 
-            resultats.append(ligne)
+            resultats_globaux.append(
+                resultat
+            )
 
             print(
                 f"  {field_type:18s} "
-                f"ell={ligne['correlation_length']:.6f} "
-                f"S={ligne['normalized_spatial_entropy']:.6f}"
+                f"ell={resultat['correlation_length']:.6f} "
+                f"S={resultat['normalized_spatial_entropy']:.6f} "
+                f"n={resultat['nombre_realisations']}"
             )
 
-    return pd.DataFrame(resultats)
+    df = pd.DataFrame(
+        resultats_globaux
+    )
+
+    if len(df) != 9:
+        raise RuntimeError(
+            "Le nombre de configurations doit être égal à 9."
+        )
+
+    return df
 
 
 # ============================================================
-# 15. EXPORT DES RÉSULTATS
+# 18. EXPORT CSV
 # ============================================================
 
-def exporter_resultats(
+def exporter_csv(
     df: pd.DataFrame,
 ) -> None:
 
@@ -526,32 +709,76 @@ def exporter_resultats(
         float_format="%.12g",
     )
 
+
+# ============================================================
+# 19. EXPORT MÉTADONNÉES
+# ============================================================
+
+def exporter_metadata() -> None:
+
     metadata = {
-        "projet": "Sherbrooke Phase Field Simulation",
+
+        "projet": (
+            "Sherbrooke Phase Field Simulation"
+        ),
+
+        "statut": (
+            "SIMULATION_NUMERIQUE"
+        ),
+
         "seed": SEED,
-        "v_phase": list(V_PHASES),
+
+        "v_phase": list(
+            V_PHASES
+        ),
+
+        "champs": list(
+            FIELD_TYPES
+        ),
+
+        "nombre_configurations": 9,
+
         "nombre_points_spatiaux": N_POINTS,
-        "domaine": [
+
+        "nombre_realisations_par_configuration": (
+            N_REALISATIONS
+        ),
+
+        "domaine_spatial": [
             X_MIN,
             X_MAX,
         ],
-        "realisations_ou": N_REALISATIONS_OU,
-        "longueur_correlation": (
-            "Premier franchissement de exp(-1) "
-            "par l'autocorrelation normalisee."
+
+        "methode_correlation": (
+            "Autocorrelation FFT non circulaire "
+            "avec correction du nombre de paires "
+            "et premier franchissement du seuil exp(-1)."
         ),
-        "entropie": (
+
+        "methode_entropie": (
             "Entropie de Shannon de la distribution "
-            "normalisee de |champ|^2, divisee par log(N)."
+            "spatiale normalisee de |champ|^2, "
+            "divisee par log(N)."
         ),
+
+        "comparabilite": (
+            "Les deux observables sont calculees "
+            "sur le meme champ pour les trois familles."
+        ),
+
         "calibration": (
-            "Parametres d'echelle phenomenologiques "
-            "initialises a partir des tendances "
-            "du tableau de reference."
+            "Echelles phenomenologiques initiales. "
+            "Les valeurs de reference ne sont pas "
+            "imposees aux resultats simules."
         ),
-        "statut": "SIMULATION_NUMERIQUE",
-        "unites": "non confirmees",
-        "csv": str(OUTPUT_CSV),
+
+        "unites": (
+            "non confirmees"
+        ),
+
+        "fichier_resultats": str(
+            OUTPUT_CSV
+        ),
     }
 
     with OUTPUT_JSON.open(
@@ -566,27 +793,109 @@ def exporter_resultats(
             ensure_ascii=False,
         )
 
-    print("\nExport terminé.")
-    print(f"CSV      : {OUTPUT_CSV}")
-    print(f"Métadonnées : {OUTPUT_JSON}")
+
+# ============================================================
+# 20. CONTRÔLE DES NEUF CONFIGURATIONS
+# ============================================================
+
+def verifier_resultats(
+    df: pd.DataFrame,
+) -> None:
+
+    attendues = {
+        (v, field)
+        for v in V_PHASES
+        for field in FIELD_TYPES
+    }
+
+    obtenues = {
+        (
+            float(row.v_phase),
+            row.field_type,
+        )
+        for row in df.itertuples()
+    }
+
+    if attendues != obtenues:
+        raise RuntimeError(
+            "Les neuf configurations attendues "
+            "ne sont pas toutes présentes."
+        )
+
+    colonnes_numeriques = [
+        "correlation_length",
+        "normalized_spatial_entropy",
+        "scale_parameter",
+    ]
+
+    if not np.isfinite(
+        df[colonnes_numeriques].to_numpy()
+    ).all():
+
+        raise RuntimeError(
+            "Des valeurs non finies sont présentes."
+        )
+
+    if not df[
+        "normalized_spatial_entropy"
+    ].between(0.0, 1.0).all():
+
+        raise RuntimeError(
+            "Entropie normalisée hors de [0, 1]."
+        )
+
+    print(
+        "\nContrôle structurel : 9 configurations présentes."
+    )
 
 
 # ============================================================
-# 16. POINT D'ENTRÉE
+# 21. POINT D'ENTRÉE
 # ============================================================
 
 def main() -> None:
 
-    print("=" * 65)
-    print("SHERBROOKE — SIMULATION COMPARATIVE DES CHAMPS")
-    print("=" * 65)
-
     df = executer_simulation()
 
-    exporter_resultats(df)
+    verifier_resultats(
+        df
+    )
 
-    print("\nTableau final :")
-    print(df.to_string(index=False))
+    exporter_csv(
+        df
+    )
+
+    exporter_metadata()
+
+    print("\n" + "=" * 70)
+    print("TABLEAU FINAL")
+    print("=" * 70)
+
+    colonnes = [
+        "v_phase",
+        "field_type",
+        "correlation_length",
+        "correlation_length_std",
+        "normalized_spatial_entropy",
+        "normalized_spatial_entropy_std",
+        "nombre_realisations",
+    ]
+
+    print(
+        df[colonnes].to_string(
+            index=False
+        )
+    )
+
+    print("\nExport terminé.")
+
+    print(
+        f"CSV : {OUTPUT_CSV}"
+    )
+
+    print(
+        f"Métadonnées : {OUTPUT_JSON}"
+    )
 
 
 if __name__ == "__main__":
