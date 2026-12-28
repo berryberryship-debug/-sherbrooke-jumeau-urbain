@@ -1,28 +1,54 @@
+
 from __future__ import annotations
 
-import matplotlib
-matplotlib.use('Agg')
-import numpy as np
-import matplotlib.pyplot as plt
 import os
-from typing import Tuple, Dict, Any, Generator
-import warnings
+from typing import Tuple, Dict, Any
 
-warnings.filterwarnings("ignore", category=RuntimeWarning)
+import matplotlib
+matplotlib.use("Agg")
 
-# ============================================================================
-# MOTEUR INTÉGRÉ RDCEA-V4 : MNT SHERBROOKE + ÉLECTROSTATIQUE + LANGEVIN
-# ============================================================================
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+# ============================================================
+# AXIOMS BASE LABS
+# SHERBROOKE — TÉLÉMÉTRIE COMPLÈTE
+#
+# Géométrie synthétique + électrostatique + dynamique
+# stochastique de charge.
+#
+# ATTENTION : le relief n'est pas un MNT LiDAR réel.
+# Le modèle ne constitue pas un calcul CFD.
+# ============================================================
 
 LITERATURE_PARAMETERS = {
-    "atmospheric_field_z": 120.0,
-    "ion_mobility": 1.4e-4,
+    "epsilon_0": 8.8541878128e-12,
     "air_permittivity_r": 1.00059,
+    "elementary_charge": 1.602176634e-19,
+    "ion_mobility": 1.4e-4,
     "diffusion_coefficient": 1.0e-5,
+    "atmospheric_field_z": 120.0,
 }
+
+MODEL_ASSUMPTIONS = {
+    "terrain_length": 6000.0,
+    "basin_altitude": 141.0,
+    "plateau_altitude": 280.0,
+    "wind_x": 3.5,
+    "wind_y": 0.0,
+    "background_ion_density": 2.0e8,
+    "initial_charge_scale": 1.0e-12,
+    "langevin_amplitude": 1.0e-14,
+    "sink_rate": 0.03,
+    "seed": 130,
+}
+
 
 class SlidingWindowBuffer:
     def __init__(self, max_len: int = 20) -> None:
+        if max_len < 1:
+            raise ValueError("max_len doit être positif.")
         self.max_len = max_len
         self.buffer: list[np.ndarray] = []
 
@@ -31,135 +57,349 @@ class SlidingWindowBuffer:
             self.buffer.pop(0)
         self.buffer.append(data.copy())
 
-def charger_relief_sherbrooke(nx: int, ny: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    longueur_terrain = 6000.0
-    x = np.linspace(-longueur_terrain / 2, longueur_terrain / 2, nx)
-    y = np.linspace(-longueur_terrain / 2, longueur_terrain / 2, ny)
+    def get_stream_matrix(self) -> np.ndarray:
+        if not self.buffer:
+            return np.empty((0,))
+        return np.stack(self.buffer, axis=0)
+
+
+def charger_relief_sherbrooke(
+    nx: int,
+    ny: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+
+    if nx < 3 or ny < 3:
+        raise ValueError("La grille doit avoir au moins 3 points par axe.")
+
+    L = MODEL_ASSUMPTIONS["terrain_length"]
+
+    x = np.linspace(-L / 2.0, L / 2.0, nx)
+    y = np.linspace(-L / 2.0, L / 2.0, ny)
+
     X, Y = np.meshgrid(x, y, indexing="ij")
-    
-    elevation = np.ones((nx, ny)) * 200.0
-    gorges_magog = np.exp(-((Y - X * 0.4)**2) / (2 * 350**2)) * (X < 800)
-    gorges_st_francois = np.exp(-((X + Y * 0.3)**2) / (2 * 450**2))
-    reseau_hydro = np.clip(gorges_magog + gorges_st_francois, 0, 1)
-    elevation -= reseau_hydro * 75.0
-    
-    mont_bellevue = np.exp(-((X + 1000)**2 + (Y + 900)**2) / (2 * 500**2))
-    elevation += mont_bellevue * 160.0
-    
+
+    # Géométrie illustrative uniquement.
+    elevation = np.full((nx, ny), 200.0)
+
+    gorge_magog = np.exp(
+        -((Y - 0.4 * X) ** 2) / (2.0 * 350.0**2)
+    ) * (X < 800.0)
+
+    gorge_saint_francois = np.exp(
+        -((X + 0.3 * Y) ** 2) / (2.0 * 450.0**2)
+    )
+
+    network = np.clip(
+        gorge_magog + gorge_saint_francois,
+        0.0,
+        1.0,
+    )
+
+    elevation -= 75.0 * network
+
+    mont_bellevue = np.exp(
+        -(
+            (X + 1000.0)**2
+            + (Y + 900.0)**2
+        ) / (2.0 * 500.0**2)
+    )
+
+    elevation += 160.0 * mont_bellevue
+
     return elevation, X, Y
 
-def generate_urban_canopy(nx: int, ny: int, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    downtown = np.exp(-((X)**2 + (Y)**2) / (2 * 800**2))
-    suburbs = np.exp(-((X)**2 + (Y)**2) / (2 * 2500**2)) * 0.5
-    np.random.seed(42)
-    street_noise = np.random.rand(nx, ny)
-    from scipy.ndimage import gaussian_filter
-    street_noise = gaussian_filter(street_noise, sigma=1)
-    return np.clip(downtown + suburbs + street_noise*0.2 - 0.1, 0, 1)
+
+def generate_urban_canopy(
+    nx: int,
+    ny: int,
+    X: np.ndarray,
+    Y: np.ndarray,
+) -> np.ndarray:
+
+    downtown = np.exp(
+        -(X**2 + Y**2) / (2.0 * 800.0**2)
+    )
+
+    suburbs = 0.5 * np.exp(
+        -(X**2 + Y**2) / (2.0 * 2500.0**2)
+    )
+
+    rng = np.random.default_rng(42)
+    noise = rng.random((nx, ny))
+
+    try:
+        from scipy.ndimage import gaussian_filter
+        noise = gaussian_filter(noise, sigma=1.0)
+    except ImportError:
+        pass
+
+    return np.clip(
+        downtown + suburbs + 0.2 * noise - 0.1,
+        0.0,
+        1.0,
+    )
+
 
 class CoupledElectrostaticSolver:
+
     @staticmethod
     def compute_electric_field(
         rho: np.ndarray,
         dx: float,
         dy: float,
-        epsilon_r: float = LITERATURE_PARAMETERS["air_permittivity_r"]
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        epsilon_0 = 8.8541878128e-12
-        eps = epsilon_0 * epsilon_r
-        nx, ny = rho.shape
-        E_bg = LITERATURE_PARAMETERS["atmospheric_field_z"]
+        epsilon_r: float = LITERATURE_PARAMETERS["air_permittivity_r"],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
 
-        KX = 2.0 * np.pi * np.fft.fftfreq(nx, d=dx)
-        KY = 2.0 * np.pi * np.fft.fftfreq(ny, d=dy)
-        KX_grid, KY_grid = np.meshgrid(KX, KY, indexing="ij")
-        K_sq = KX_grid**2 + KY_grid**2
-        K_sq[0, 0] = 1.0
+        if rho.ndim != 2:
+            raise ValueError("rho doit être une matrice 2D.")
+
+        eps = (
+            LITERATURE_PARAMETERS["epsilon_0"]
+            * epsilon_r
+        )
+
+        nx, ny = rho.shape
+
+        kx = 2.0 * np.pi * np.fft.fftfreq(nx, d=dx)
+        ky = 2.0 * np.pi * np.fft.fftfreq(ny, d=dy)
+
+        KX, KY = np.meshgrid(kx, ky, indexing="ij")
+        k2 = KX**2 + KY**2
 
         rho_fft = np.fft.fft2(rho - np.mean(rho))
-        phi_fft = rho_fft / (eps * K_sq)
-        phi_fft[0, 0] = 0.0
-        phi_perturbation = np.real(np.fft.ifft2(phi_fft))
 
-        dphi_dx, dphi_dy = np.gradient(phi_perturbation, dx, dy, edge_order=2)
+        phi_fft = np.zeros_like(rho_fft, dtype=complex)
+        valid = k2 > 0.0
+
+        # Laplacien(phi) = -rho / epsilon
+        phi_fft[valid] = rho_fft[valid] / (eps * k2[valid])
+
+        phi = np.real(np.fft.ifft2(phi_fft))
+
+        dphi_dx = (
+            np.roll(phi, -1, axis=0)
+            - np.roll(phi, 1, axis=0)
+        ) / (2.0 * dx)
+
+        dphi_dy = (
+            np.roll(phi, -1, axis=1)
+            - np.roll(phi, 1, axis=1)
+        ) / (2.0 * dy)
+
         Ex = -dphi_dx
         Ey = -dphi_dy
-        Ez = E_bg * np.ones_like(Ex)
-        E_magnitude = np.sqrt(Ex**2 + Ey**2 + Ez**2)
-        return E_magnitude, Ex, Ey
 
-def simulate_telemetric_sherbrooke() -> None:
-    print("=" * 75)
-    print("SIMULATION INTÉGRÉE : MNT SHERBROOKE + ÉLECTROSTATIQUE + LANGEVIN (280k)")
-    print("=" * 75)
-    
-    nx, ny = 100, 100
+        Ez = np.full_like(
+            Ex,
+            LITERATURE_PARAMETERS["atmospheric_field_z"],
+        )
+
+        magnitude = np.sqrt(Ex**2 + Ey**2 + Ez**2)
+
+        return magnitude, Ex, Ey, phi
+
+
+def simulate_telemetric_sherbrooke(
+    nx: int = 100,
+    ny: int = 100,
+    steps: int = 40,
+    dt: float = 0.5,
+    seed: int | None = None,
+) -> Dict[str, Any]:
+
+    if steps < 1 or dt <= 0.0:
+        raise ValueError("steps et dt doivent être positifs.")
+
     elevation, X, Y = charger_relief_sherbrooke(nx, ny)
-    urban_canopy = generate_urban_canopy(nx, ny, X, Y)
+    canopy = generate_urban_canopy(nx, ny, X, Y)
+
     dx = float(X[1, 0] - X[0, 0])
     dy = float(Y[0, 1] - Y[0, 0])
 
-    window_buffer = SlidingWindowBuffer(max_len=15)
-    
-    depth_factor = 1.0 - (elevation - np.min(elevation)) / (np.max(elevation) - np.min(elevation) + 1e-6)
-    rho = 1.0e-12 + 4.0e-11 * (np.clip(depth_factor, 0.0, 1.0) ** 2)
+    rng = np.random.default_rng(
+        MODEL_ASSUMPTIONS["seed"] if seed is None else seed
+    )
+
+    buffer = SlidingWindowBuffer(max_len=15)
+
+    # Densité nette de charge initiale.
+    # La distribution est hypothétique.
+    depth = 1.0 - (
+        (elevation - elevation.min())
+        / (elevation.max() - elevation.min() + 1e-12)
+    )
+
+    rho = (
+        MODEL_ASSUMPTIONS["initial_charge_scale"]
+        + 4.0e-11 * np.clip(depth, 0.0, 1.0)**2
+    )
 
     mu = LITERATURE_PARAMETERS["ion_mobility"]
     D = LITERATURE_PARAMETERS["diffusion_coefficient"]
-    dt = 0.5
-    steps = 40
 
-    last_E_mag = None
+    wind_x = MODEL_ASSUMPTIONS["wind_x"]
+    wind_y = MODEL_ASSUMPTIONS["wind_y"]
+
+    sigma = MODEL_ASSUMPTIONS["langevin_amplitude"]
+    sink_rate = MODEL_ASSUMPTIONS["sink_rate"]
 
     for step in range(steps):
-        E_mag, Ex, Ey = CoupledElectrostaticSolver.compute_electric_field(rho, dx, dy)
-        last_E_mag = E_mag
 
-        thermal_noise = np.random.normal(0, 1e-13, (nx, ny)) * urban_canopy
+        E_mag, Ex, Ey, phi = (
+            CoupledElectrostaticSolver.compute_electric_field(
+                rho, dx, dy
+            )
+        )
 
-        drho_dx, drho_dy = np.gradient(rho, dx, dy, edge_order=2)
-        drift_term = -mu * (Ex * drho_dx + Ey * drho_dy)
-        diffusion_term = D * (np.gradient(drho_dx, dx, axis=0) + np.gradient(drho_dy, dy, axis=1))
-        
-        diffusion_resistance = 1.0 - (0.7 * urban_canopy)
+        grad_x = (
+            np.roll(rho, -1, axis=0)
+            - np.roll(rho, 1, axis=0)
+        ) / (2.0 * dx)
 
-        d_rho_dt = drift_term + diffusion_term + thermal_noise - (0.03 * rho * diffusion_resistance)
-        rho += d_rho_dt * dt
+        grad_y = (
+            np.roll(rho, -1, axis=1)
+            - np.roll(rho, 1, axis=1)
+        ) / (2.0 * dy)
+
+        laplacian = (
+            (
+                np.roll(rho, -1, axis=0)
+                - 2.0 * rho
+                + np.roll(rho, 1, axis=0)
+            ) / dx**2
+            +
+            (
+                np.roll(rho, -1, axis=1)
+                - 2.0 * rho
+                + np.roll(rho, 1, axis=1)
+            ) / dy**2
+        )
+
+        # Approximation de transport de charge.
+        # Elle ne remplace pas un modèle à deux espèces ioniques.
+        drift = -mu * (Ex * grad_x + Ey * grad_y)
+
+        advection = -(
+            wind_x * grad_x
+            + wind_y * grad_y
+        )
+
+        diffusion = D * laplacian
+
+        # Bruit de Langevin discretisé avec sqrt(dt).
+        # sigma est un paramètre de modèle, non une mesure.
+        stochastic = (
+            sigma
+            * canopy
+            * rng.normal(size=(nx, ny))
+            / np.sqrt(dt)
+        )
+
+        sink = sink_rate * (
+            1.0 - 0.7 * canopy
+        ) * rho
+
+        rho += dt * (
+            drift
+            + advection
+            + diffusion
+            - sink
+        ) + stochastic * np.sqrt(dt)
+
         rho = np.maximum(rho, 1.0e-15)
 
-        window_buffer.push(rho)
+        buffer.push(rho)
+
         if step % 10 == 0:
-            print(f" -> Étape {step:02d} | Densité moyenne : {float(np.mean(rho)):.6e}")
+            print(
+                f"Étape {step:02d} | "
+                f"Charge moyenne : {np.mean(rho):.6e} C/m³"
+            )
+
+    E_mag, Ex, Ey, phi = (
+        CoupledElectrostaticSolver.compute_electric_field(
+            rho, dx, dy
+        )
+    )
+
+    return {
+        "elevation": elevation,
+        "canopy": canopy,
+        "rho": rho,
+        "E_mag": E_mag,
+        "Ex": Ex,
+        "Ey": Ey,
+        "potential": phi,
+        "buffer": buffer.get_stream_matrix(),
+        "X": X,
+        "Y": Y,
+        "dx": dx,
+        "dy": dy,
+    }
+
+
+def save_telemetry_results(
+    results: Dict[str, Any],
+    filepath: str,
+) -> None:
+
+    X = results["X"]
+    Y = results["Y"]
+
+    fig, axes = plt.subplots(2, 2, figsize=(13, 10))
+
+    fields = [
+        (results["elevation"], "Relief synthétique", "Altitude (m)", "terrain"),
+        (results["canopy"], "Indice de couverture urbaine synthétique", "Indice", "magma"),
+        (results["rho"], "Densité nette de charge", "C/m³", "coolwarm"),
+        (results["E_mag"], "Magnitude du champ électrique", "V/m", "plasma"),
+    ]
+
+    for ax, (field, title, label, cmap) in zip(axes.flat, fields):
+        im = ax.imshow(
+            field.T,
+            extent=[X.min(), X.max(), Y.min(), Y.max()],
+            origin="lower",
+            cmap=cmap,
+            aspect="equal",
+        )
+        ax.set_title(title)
+        ax.set_xlabel("Est-Ouest (m)")
+        ax.set_ylabel("Nord-Sud (m)")
+        fig.colorbar(im, ax=ax, label=label)
+
+    fig.suptitle(
+        "Sherbrooke — télémétrie électrostatique exploratoire"
+    )
+
+    plt.tight_layout()
+    plt.savefig(filepath, dpi=250)
+    plt.close(fig)
+
+
+def execute_protocol() -> None:
+
+    print("=" * 72)
+    print("SHERBROOKE — TÉLÉMÉTRIE ÉLECTROSTATIQUE")
+    print("=" * 72)
+
+    results = simulate_telemetric_sherbrooke()
 
     download_dir = "/sdcard/Download"
     os.makedirs(download_dir, exist_ok=True)
-    filepath = os.path.join(download_dir, "sherbrooke_telemetrie_complete.png")
 
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
-    
-    im0 = axes[0].imshow(elevation.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='terrain')
-    axes[0].set_title("1. MNT Télémétrique Sherbrooke")
-    plt.colorbar(im0, ax=axes[0], label="Altitude (m)")
-    
-    im1 = axes[1].imshow(urban_canopy.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='magma')
-    axes[1].set_title("2. Empreinte Urbaine & Bâti (280k)")
-    plt.colorbar(im1, ax=axes[1], label="Densité")
-    
-    im2 = axes[2].imshow(last_E_mag.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='plasma')
-    axes[2].set_title("3. Champ Électrique & Langevin Couplés")
-    plt.colorbar(im2, ax=axes[2], label="V/m")
+    filepath = os.path.join(
+        download_dir,
+        "sherbrooke_telemetrie_complete.png",
+    )
 
-    for ax in axes:
-        ax.set_xlabel("Est-Ouest (m)")
-        ax.set_ylabel("Nord-Sud (m)")
-        ax.plot(-1000, -900, 'r^', markersize=8, label="Mont-Bellevue")
-        ax.plot(0, 0, 'wo', markersize=5, label="Confluent (C-V)")
-        ax.legend(loc="upper right", fontsize=8)
+    save_telemetry_results(results, filepath)
 
-    plt.tight_layout()
-    plt.savefig(filepath, dpi=300)
-    plt.close()
-    print(f"\n✓ Simulation intégrée réussie. Fichier : {filepath}")
+    print("Champ électrique moyen :", np.mean(results["E_mag"]), "V/m")
+    print("Charge nette moyenne :", np.mean(results["rho"]), "C/m³")
+    print("États conservés :", results["buffer"].shape[0])
+    print("Image :", filepath)
+
 
 if __name__ == "__main__":
-    simulate_telemetric_sherbrooke()
+    execute_protocol()
