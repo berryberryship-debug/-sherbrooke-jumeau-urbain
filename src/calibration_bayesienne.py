@@ -2,14 +2,8 @@
 # -*- coding: utf-8 -*-
 
 """
-Calibration bayésienne pour sherbrooke-jumeau-urbain.
-
-Met à jour la distribution de probabilité du paramètre de filtration
-de la canopée (eta_can) à partir d'observations terrain du ratio :
-    R = n_light(canopée) / n_light(rue)
-
-Formule de Bayes (version discrète normalisée) :
-    P(H_i | E) = [P(E | H_i) * P(H_i)] / sum_j [P(E | H_j) * P(H_j)]
+Module unifié : sensibilité à deux populations d'ions et calibration bayésienne
+de la filtration de la canopée (eta_can) pour sherbrooke-jumeau-urbain.
 """
 
 from __future__ import annotations
@@ -20,16 +14,103 @@ import os
 import numpy as np
 
 
-def ratio_theorique_canopee(eta_can: np.ndarray) -> np.ndarray:
-    """
-    Correspondance interpolée entre eta_can et le ratio Can/Rue issu
-    de src/analyse_sensibilite_ions.py :
-        eta_can : [0.15, 0.30, 0.45, 0.60]
-        ratio   : [1.17, 1.42, 1.81, 2.47]
-    """
-    eta_ref = np.array([0.15, 0.30, 0.45, 0.60], dtype=float)
-    ratio_ref = np.array([1.17, 1.42, 1.81, 2.47], dtype=float)
-    return np.interp(eta_can, eta_ref, ratio_ref)
+def equilibre_stationnaire(
+    q_0: float,
+    alpha: float,
+    beta_0: float,
+    N_a: float,
+    k_leaf: float,
+    k_dep_heavy: float,
+) -> tuple[float, float]:
+    """Résout alpha*n^2 + (beta*N_a + k_leaf)*n - q_0 = 0 pour n_light, puis n_heavy."""
+    c_b = (beta_0 * N_a) + k_leaf
+    n_light = (-c_b + np.sqrt(c_b**2 + 4.0 * alpha * q_0)) / (2.0 * alpha)
+    n_heavy = (beta_0 * N_a * n_light) / k_dep_heavy
+    return float(n_light), float(n_heavy)
+
+
+def ratio_theorique_canopee(
+    eta_can: np.ndarray,
+    q_0: float = 10.0,
+    alpha: float = 1.6e-6,
+    beta_0: float = 5.0e-6,
+    N_a0: float = 3.0e4,
+    k_leaf: float = 4.0e-4,
+    k_dep_heavy: float = 1.0e-3,
+) -> np.ndarray:
+    """Calcule le ratio n_light(canopée) / n_light(rue) directement sur la grille eta_can."""
+    nl_rue, _ = equilibre_stationnaire(
+        q_0=q_0,
+        alpha=alpha,
+        beta_0=beta_0,
+        N_a=N_a0,
+        k_leaf=0.0,
+        k_dep_heavy=k_dep_heavy,
+    )
+    ratios = []
+    for eta in np.asarray(eta_can, dtype=float):
+        n_a_can = N_a0 * (1.0 - float(eta))
+        nl_can, _ = equilibre_stationnaire(
+            q_0=q_0,
+            alpha=alpha,
+            beta_0=beta_0,
+            N_a=n_a_can,
+            k_leaf=k_leaf,
+            k_dep_heavy=k_dep_heavy,
+        )
+        ratios.append(nl_can / nl_rue)
+    return np.asarray(ratios, dtype=float)
+
+
+def executer_analyse_sensibilite(
+    out_csv: str = "results/sensibilite_ions_canopee.csv",
+) -> str:
+    """Compare l'état stationnaire rue minéralisée vs canopée pour eta_can in [0.15, 0.30, 0.45, 0.60]."""
+    q_0 = 10.0
+    alpha = 1.6e-6
+    beta_0 = 5.0e-6
+    N_a0 = 3.0e4
+    k_leaf = 4.0e-4
+    k_dep_heavy = 1.0e-3
+
+    nl_rue, nh_rue = equilibre_stationnaire(q_0, alpha, beta_0, N_a0, 0.0, k_dep_heavy)
+
+    print("==========================================================================")
+    print("  SPECTROMETRIE TRACEURS : DEUX POPULATIONS & SENSIBILITE (eta_can)")
+    print("==========================================================================")
+    print(f"[RUE MINERALISEE]  n_light = {nl_rue:.1f} cm^-3 | n_heavy = {nh_rue:.0f} cm^-3 | L/H = {nl_rue / nh_rue:.4f}")
+    print("--------------------------------------------------------------------------")
+    print(" eta_can | Ratio (Can/Rue) | n_light (Can) | n_heavy (Can) | Ratio L/H (Can)")
+    print("--------------------------------------------------------------------------")
+
+    lignes = []
+    for eta in [0.15, 0.30, 0.45, 0.60]:
+        n_a_can = N_a0 * (1.0 - eta)
+        nl_can, nh_can = equilibre_stationnaire(q_0, alpha, beta_0, n_a_can, k_leaf, k_dep_heavy)
+        ratio_abs = nl_can / nl_rue
+        ratio_lh = nl_can / nh_can
+        print(f"  {eta:.2f}   |      {ratio_abs:.2f}       |     {nl_can:.1f}      |    {nh_can:.0f}     |     {ratio_lh:.4f}")
+        lignes.append({
+            "eta_can": round(eta, 2),
+            "N_a_can_cm3": round(n_a_can, 1),
+            "n_light_rue_cm3": round(nl_rue, 2),
+            "n_heavy_rue_cm3": round(nh_rue, 1),
+            "n_light_can_cm3": round(nl_can, 2),
+            "n_heavy_can_cm3": round(nh_can, 1),
+            "ratio_can_rue": round(ratio_abs, 3),
+            "ratio_LH_can": round(ratio_lh, 5),
+        })
+
+    print("--------------------------------------------------------------------------")
+
+    os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
+    with open(out_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(lignes[0].keys()))
+        writer.writeheader()
+        writer.writerows(lignes)
+
+    print(f"CSV exporte : {out_csv}")
+    return out_csv
 
 
 def mise_a_jour_bayesienne(
@@ -38,17 +119,12 @@ def mise_a_jour_bayesienne(
     observation_ratio: float,
     incertitude_mesure: float,
 ) -> np.ndarray:
-    """
-    Met à jour le prior avec une observation gaussienne (vraisemblance).
-    """
+    """Met à jour le prior avec une observation gaussienne (vraisemblance)."""
     if incertitude_mesure <= 0:
         raise ValueError("incertitude_mesure doit être > 0.")
 
-    # Vraisemblance P(E | H) : densité gaussienne (constante annulée à la normalisation)
     log_vrais = -0.5 * ((observation_ratio - hypotheses_ratio) / incertitude_mesure) ** 2
     log_post = np.log(prior + 1e-300) + log_vrais
-
-    # Décalage numérique pour éviter les débordements
     log_post -= np.max(log_post)
     post = np.exp(log_post)
     return post / np.sum(post)
@@ -73,11 +149,7 @@ def calculer_stats_posteriori(
 
 
 def charger_ratios_depuis_csv(filepath: str) -> list[float]:
-    """
-    Lit des relevés terrain au format docs/protocole_terrain.md
-    (colonnes : timestamp_iso,site,zone,hauteur_m,...,n_light_cm3,...)
-    et calcule un ratio canopée/rue par site.
-    """
+    """Lit des relevés terrain (colonnes site, zone, n_light_cm3) et calcule un ratio canopée/rue par site."""
     valeurs: dict[str, dict[str, list[float]]] = {}
     with open(filepath, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -109,11 +181,8 @@ def executer_calibration(
     incertitude_mesure: float = 0.20,
     out_csv: str = "results/calibration_bayesienne_eta.csv",
 ) -> None:
-    # Grille d'hypothèses sur eta_can
     eta_grille = np.linspace(0.15, 0.60, 46)
     ratio_predit = ratio_theorique_canopee(eta_grille)
-
-    # Prior uniforme (aucune préférence avant observation)
     distribution = np.ones_like(eta_grille) / len(eta_grille)
 
     print("=" * 72)
@@ -136,7 +205,6 @@ def executer_calibration(
             f"| MAP = {stats['eta_map']:.2f}"
         )
 
-    # Sauvegarde de la distribution finale
     os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
     with open(out_csv, mode="w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -148,18 +216,18 @@ def executer_calibration(
 
 
 def main() -> None:
-    # Auto-test avec des observations fictives tant qu'il n'y a pas de CSV terrain
+    executer_analyse_sensibilite()
+
     fichier_terrain = "results/mesures_terrain.csv"
     if os.path.exists(fichier_terrain):
         observations = charger_ratios_depuis_csv(fichier_terrain)
         if observations:
-            print(f"Observations chargées depuis {fichier_terrain}")
+            print(f"\nObservations chargées depuis {fichier_terrain}")
             executer_calibration(observations, incertitude_mesure=0.20)
             return
 
-    print("[Mode démonstration — aucun fichier results/mesures_terrain.csv détecté]")
-    observations_demo = [1.45, 1.55, 1.38]
-    executer_calibration(observations_demo, incertitude_mesure=0.20)
+    print("\n[Mode démonstration — aucun fichier results/mesures_terrain.csv détecté]")
+    executer_calibration([1.45, 1.55, 1.38], incertitude_mesure=0.20)
 
 
 if __name__ == "__main__":
