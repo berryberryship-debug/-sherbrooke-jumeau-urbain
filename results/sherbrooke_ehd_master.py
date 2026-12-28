@@ -5,17 +5,20 @@
 """
 AXIOMS BASE LABS
 SHERBROOKE EHD MASTER SYSTEM
-Version 3.0 — Moteur intégré
+Version 3.1 — Moteur intégré avec tableau de bord graphique
 
-Fusion de :
-    1. sherbrooke_ehd_master.py — moteur physique exploratoire 2.2
+Fichier :
+    results/sherbrooke_ehd_master.py
+
+FUSION :
+    1. sherbrooke_ehd_master.py — moteur physique exploratoire
     2. sherbrooke_ehd_matrix.py — analyse matricielle spatiale
 
 ARCHITECTURE
 ------------
 A. Environnement spatial et orographie
 B. Champ électrique et populations ioniques
-C. Charge volumique et force de Coulomb
+C. Charge volumique et force électrostatique
 D. Échelles physiques :
    - longueur de Debye
    - conductivité ionique
@@ -30,7 +33,16 @@ H. Moments spatiaux
 I. Covariance à retards spatiaux
 J. Analyse spectrale matricielle
 K. Entropie statistique normalisée
-L. Export CSV et rapport synthétique
+L. Export des données spatiales CSV
+M. Export du spectre matriciel CSV
+N. Tableau de bord graphique PNG
+O. Rapport synthétique
+
+SORTIES
+-------
+results/sherbrooke_ehd_master_results.csv
+results/sherbrooke_ehd_master_spectrum.csv
+results/sherbrooke_ehd_master_dashboard.png
 
 LIMITES
 -------
@@ -176,10 +188,6 @@ def validate_nonnegative(name, value):
 def immutable_array(values):
     """
     Crée un tableau NumPy adossé à un objet bytes immuable.
-
-    Contrairement à setflags(write=False) sur un tableau
-    propriétaire de sa mémoire, cette méthode empêche
-    de réactiver l'écriture avec setflags(write=True).
     """
 
     array = np.ascontiguousarray(
@@ -207,7 +215,7 @@ def build_spatial_grid(nx=200, dx=2.5):
 
     x = np.arange(nx, dtype=float) * dx
 
-    # Domaine périodique FFT : N * dx.
+    # Convention de domaine périodique FFT : N * dx.
     domain_length = float(nx * dx)
 
     return x, domain_length
@@ -225,10 +233,16 @@ def build_topography(
 ):
     x = validate_array("x", x, minimum_size=2)
 
-    width = validate_positive(
-        "width",
-        width,
-    )
+    amplitude = float(amplitude)
+    center = float(center)
+
+    if not np.isfinite(amplitude):
+        raise ValueError("amplitude doit être finie.")
+
+    if not np.isfinite(center):
+        raise ValueError("center doit être fini.")
+
+    width = validate_positive("width", width)
 
     terrain = amplitude / (
         1.0 + np.exp(-(x - center) / width)
@@ -468,7 +482,6 @@ def compute_physical_scales(
     drift_neg = -mu_neg * e_mean
 
     # 5. Reynolds électrique.
-    # Re_E = tau_M / tau_adv = tau_M * U / L.
     reynolds_electric = (
         tau_maxwell
         * advection_velocity
@@ -504,8 +517,7 @@ def apply_spatial_screening_filter(
         H(k) = 1 / (1 + (k * lambda_D)^2)
 
     Opérateur diagnostique inspiré de l'échelle de Debye.
-
-    Il ne résout pas les équations de transport ionique.
+    Ne résout pas les équations de transport ionique.
     """
 
     values = validate_array(
@@ -552,8 +564,8 @@ def diagnostic_spatial_low_pass(
     """
     Passe-bas spatial spectral indépendant.
 
-    Ce filtre n'est pas une seconde représentation
-    de la relaxation de Maxwell ou du filtrage de Debye.
+    Ce filtre n'est pas une représentation de la
+    relaxation de Maxwell ou du filtrage de Debye.
     """
 
     values = validate_array(
@@ -758,10 +770,7 @@ def calculate_lag_covariance_spectrum(
         minimum_size=4,
     )
 
-    if not isinstance(
-        embedding_dimension,
-        int,
-    ):
+    if not isinstance(embedding_dimension, int):
         raise ValueError(
             "embedding_dimension doit être entier."
         )
@@ -805,15 +814,12 @@ def calculate_lag_covariance_spectrum(
         0.0,
     )
 
-    eigenvalues = np.sort(
-        eigenvalues
-    )
+    eigenvalues = np.sort(eigenvalues)
 
     maximum_eigenvalue = float(
         np.max(eigenvalues)
     )
 
-    # Tolérance relative à l'échelle propre de la matrice.
     if maximum_eigenvalue > 0:
         tolerance = (
             np.finfo(float).eps
@@ -855,10 +861,7 @@ def calculate_normalized_entropy(signal):
         return 0.0
 
     probabilities = energy / total
-
-    probabilities = probabilities[
-        probabilities > 0
-    ]
+    probabilities = probabilities[probabilities > 0]
 
     entropy = -np.sum(
         probabilities * np.log2(probabilities)
@@ -873,7 +876,7 @@ def calculate_normalized_entropy(signal):
 
 
 # ============================================================
-# EXPORT CSV
+# EXPORT CSV — DONNÉES SPATIALES
 # ============================================================
 
 def export_master_csv(
@@ -934,6 +937,381 @@ def export_master_csv(
 
 
 # ============================================================
+# EXPORT CSV — SPECTRE MATRICIEL
+# ============================================================
+
+def export_matrix_spectrum_csv(
+    result,
+    destination,
+):
+    """
+    Exporte les valeurs propres de la covariance spatiale.
+
+    Les valeurs propres sont présentées en ordre décroissant.
+    Ce fichier contient le spectre, pas la matrice de covariance
+    complète.
+    """
+
+    destination = Path(destination)
+
+    destination.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    eigenvalues = np.asarray(
+        result.matrix.covariance_eigenvalues,
+        dtype=float,
+    )
+
+    if eigenvalues.ndim != 1:
+        raise ValueError(
+            "Le spectre doit être un tableau unidimensionnel."
+        )
+
+    if not np.all(np.isfinite(eigenvalues)):
+        raise ValueError(
+            "Le spectre contient des valeurs non finies."
+        )
+
+    if np.any(eigenvalues < 0.0):
+        raise ValueError(
+            "Une valeur propre négative a été détectée."
+        )
+
+    eigenvalues = eigenvalues[::-1].copy()
+
+    total = float(np.sum(eigenvalues))
+
+    if total > 0.0:
+        normalized = eigenvalues / total
+    else:
+        normalized = np.zeros_like(eigenvalues)
+
+    cumulative = np.cumsum(normalized)
+
+    with destination.open(
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.writer(file)
+
+        writer.writerow([
+            "eigenvalue_rank",
+            "covariance_eigenvalue",
+            "normalized_eigenvalue",
+            "cumulative_spectral_energy",
+            "covariance_rank",
+            "spectral_gap",
+        ])
+
+        for index, value in enumerate(eigenvalues, start=1):
+            writer.writerow([
+                index,
+                float(value),
+                float(normalized[index - 1]),
+                float(cumulative[index - 1]),
+                int(result.matrix.covariance_rank),
+                float(result.matrix.spectral_gap),
+            ])
+
+    return destination
+
+
+# ============================================================
+# TABLEAU DE BORD GRAPHIQUE
+# ============================================================
+
+def generate_dashboard(
+    result,
+    destination="results/sherbrooke_ehd_master_dashboard.png",
+    dpi=180,
+):
+    """
+    Produit un tableau de bord de six graphiques :
+
+    1. Orographie et pente.
+    2. Champ électrique et humidité.
+    3. Densités ioniques.
+    4. Force électrostatique brute et filtrée.
+    5. Fluctuations OU et signaux filtrés.
+    6. Spectre des valeurs propres et énergie cumulée.
+
+    Matplotlib est requis uniquement pour cette fonction.
+    """
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError(
+            "Matplotlib est nécessaire pour générer le tableau "
+            "de bord. Les calculs et exports CSV restent "
+            "disponibles sans Matplotlib."
+        ) from exc
+
+    destination = Path(destination)
+    destination.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    x = result.x
+
+    fig, axes = plt.subplots(
+        3,
+        2,
+        figsize=(16, 13),
+        constrained_layout=True,
+    )
+
+    fig.suptitle(
+        "SHERBROOKE EHD MASTER SYSTEM — VERSION 3.1\n"
+        "Simulation spatiale synthétique et diagnostics matriciels",
+        fontsize=15,
+        fontweight="bold",
+    )
+
+    # --------------------------------------------------------
+    # 1. OROGRAPHIE ET PENTE
+    # --------------------------------------------------------
+
+    ax = axes[0, 0]
+
+    line_terrain = ax.plot(
+        x,
+        result.terrain,
+        label="Altitude du terrain",
+        linewidth=2.0,
+    )
+
+    ax.set_title("1. Orographie et pente")
+    ax.set_xlabel("Distance spatiale (m)")
+    ax.set_ylabel("Altitude (m)")
+    ax.grid(True, alpha=0.25)
+
+    ax_slope = ax.twinx()
+
+    line_slope = ax_slope.plot(
+        x,
+        result.terrain_slope,
+        label="Pente",
+        linestyle="--",
+        linewidth=1.5,
+    )
+
+    ax_slope.set_ylabel("Pente (m/m)")
+
+    lines = line_terrain + line_slope
+    labels = [line.get_label() for line in lines]
+
+    ax.legend(lines, labels, loc="best")
+
+    # --------------------------------------------------------
+    # 2. CHAMP ÉLECTRIQUE ET HUMIDITÉ
+    # --------------------------------------------------------
+
+    ax = axes[0, 1]
+
+    line_field = ax.plot(
+        x,
+        result.electric_field,
+        label="Champ électrique",
+        linewidth=2.0,
+    )
+
+    ax.set_title("2. Environnement électrique")
+    ax.set_xlabel("Distance spatiale (m)")
+    ax.set_ylabel("Champ électrique (V/m)")
+    ax.grid(True, alpha=0.25)
+
+    ax_humidity = ax.twinx()
+
+    line_humidity = ax_humidity.plot(
+        x,
+        result.relative_humidity * 100.0,
+        label="Humidité relative",
+        linestyle="--",
+        linewidth=1.5,
+    )
+
+    ax_humidity.set_ylabel("Humidité relative (%)")
+
+    lines = line_field + line_humidity
+    labels = [line.get_label() for line in lines]
+
+    ax.legend(lines, labels, loc="best")
+
+    # --------------------------------------------------------
+    # 3. DENSITÉS IONIQUES
+    # --------------------------------------------------------
+
+    ax = axes[1, 0]
+
+    ax.plot(
+        x,
+        result.positive_ion_density,
+        label="Ions positifs",
+        linewidth=2.0,
+    )
+
+    ax.plot(
+        x,
+        result.negative_ion_density,
+        label="Ions négatifs",
+        linewidth=2.0,
+        linestyle="--",
+    )
+
+    ax.set_title("3. Populations ioniques")
+    ax.set_xlabel("Distance spatiale (m)")
+    ax.set_ylabel("Densité ionique (m⁻³)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="best")
+
+    # --------------------------------------------------------
+    # 4. FORCE ÉLECTROSTATIQUE
+    # --------------------------------------------------------
+
+    ax = axes[1, 1]
+
+    ax.plot(
+        x,
+        result.electric_force,
+        label="Force brute",
+        linewidth=2.0,
+    )
+
+    ax.plot(
+        x,
+        result.debye_filtered_force,
+        label="Force filtrée — Debye",
+        linewidth=1.8,
+        linestyle="--",
+    )
+
+    ax.set_title("4. Force électrostatique volumique")
+    ax.set_xlabel("Distance spatiale (m)")
+    ax.set_ylabel("Force volumique (N/m³)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="best")
+
+    # --------------------------------------------------------
+    # 5. FLUCTUATIONS ET FILTRAGE
+    # --------------------------------------------------------
+
+    ax = axes[2, 0]
+
+    ax.plot(
+        x,
+        result.background_fluctuation,
+        label="Fluctuation OU",
+        linewidth=1.1,
+        alpha=0.75,
+    )
+
+    ax.plot(
+        x,
+        result.composite_signal,
+        label="Signal composite",
+        linewidth=1.3,
+    )
+
+    ax.plot(
+        x,
+        result.diagnostic_filtered_signal,
+        label="Signal filtré diagnostique",
+        linewidth=2.0,
+        linestyle="--",
+    )
+
+    ax.set_title("5. Fluctuations et filtrage spatial")
+    ax.set_xlabel("Distance spatiale (m)")
+    ax.set_ylabel("Amplitude (unités du signal)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="best")
+
+    # --------------------------------------------------------
+    # 6. SPECTRE MATRICIEL
+    # --------------------------------------------------------
+
+    ax = axes[2, 1]
+
+    eigenvalues = np.asarray(
+        result.matrix.covariance_eigenvalues,
+        dtype=float,
+    )[::-1]
+
+    indices = np.arange(1, eigenvalues.size + 1)
+
+    total = float(np.sum(eigenvalues))
+
+    if total > 0:
+        normalized = eigenvalues / total
+    else:
+        normalized = np.zeros_like(eigenvalues)
+
+    cumulative = np.cumsum(normalized)
+
+    ax.plot(
+        indices,
+        eigenvalues,
+        marker="o",
+        markersize=3,
+        linewidth=1.5,
+        label="Valeurs propres",
+    )
+
+    ax.set_title(
+        "6. Spectre de covariance spatiale"
+    )
+
+    ax.set_xlabel("Rang spectral")
+    ax.set_ylabel("Valeur propre")
+    ax.grid(True, alpha=0.25)
+
+    ax_cumulative = ax.twinx()
+
+    ax_cumulative.plot(
+        indices,
+        cumulative,
+        linestyle="--",
+        linewidth=1.8,
+        label="Énergie spectrale cumulée",
+    )
+
+    ax_cumulative.set_ylabel(
+        "Énergie spectrale cumulée"
+    )
+
+    ax_cumulative.set_ylim(0.0, 1.05)
+
+    lines_1, labels_1 = ax.get_legend_handles_labels()
+    lines_2, labels_2 = ax_cumulative.get_legend_handles_labels()
+
+    ax.legend(
+        lines_1 + lines_2,
+        labels_1 + labels_2,
+        loc="best",
+    )
+
+    # --------------------------------------------------------
+    # SAUVEGARDE
+    # --------------------------------------------------------
+
+    fig.savefig(
+        destination,
+        dpi=dpi,
+        bbox_inches="tight",
+    )
+
+    plt.close(fig)
+
+    return destination
+
+
+# ============================================================
 # MOTEUR PRINCIPAL INTÉGRÉ
 # ============================================================
 
@@ -950,16 +1328,18 @@ def executer_modele_integre(
     seed=42,
     embedding_dimension=16,
     output_path="results/sherbrooke_ehd_master_results.csv",
+    spectrum_path="results/sherbrooke_ehd_master_spectrum.csv",
+    plot_path="results/sherbrooke_ehd_master_dashboard.png",
 ):
     """
-    Exécute l'ensemble du moteur EHD intégré.
+    Exécute le moteur EHD intégré.
 
-    Le résultat contient les variables spatiales, les échelles
-    physiques, les diagnostics matriciels et les statistiques.
+    Les chemins d'export peuvent être définis à None
+    pour désactiver individuellement une sortie.
     """
 
     # --------------------------------------------------------
-    # 1. Grille
+    # 1. GRILLE
     # --------------------------------------------------------
 
     x, domain_length = build_spatial_grid(
@@ -968,13 +1348,13 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 2. Orographie
+    # 2. OROGRAPHIE
     # --------------------------------------------------------
 
     terrain, terrain_slope = build_topography(x)
 
     # --------------------------------------------------------
-    # 3. Environnement électrique
+    # 3. ENVIRONNEMENT ÉLECTRIQUE
     # --------------------------------------------------------
 
     (
@@ -989,7 +1369,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 4. Charge et force
+    # 4. CHARGE ET FORCE
     # --------------------------------------------------------
 
     charge_density = calculate_charge_density(
@@ -1003,7 +1383,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 5. Échelles physiques
+    # 5. ÉCHELLES PHYSIQUES
     # --------------------------------------------------------
 
     scales = compute_physical_scales(
@@ -1017,7 +1397,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 6. Filtrage de Debye
+    # 6. FILTRAGE DE DEBYE
     # --------------------------------------------------------
 
     debye_filtered_force = apply_spatial_screening_filter(
@@ -1027,7 +1407,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 7. Fluctuations OU
+    # 7. FLUCTUATIONS OU
     # --------------------------------------------------------
 
     background = generate_ou_spatial_process(
@@ -1038,7 +1418,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 8. Signal composite
+    # 8. SIGNAL COMPOSITE
     # --------------------------------------------------------
 
     force_scale = max(
@@ -1052,7 +1432,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 9. Filtrage diagnostique indépendant
+    # 9. FILTRAGE DIAGNOSTIQUE INDÉPENDANT
     # --------------------------------------------------------
 
     filtered_signal = diagnostic_spatial_low_pass(
@@ -1062,7 +1442,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 10. Proxy énergétique
+    # 10. PROXY ÉNERGÉTIQUE ET ENTROPIE
     # --------------------------------------------------------
 
     energy_proxy = np.abs(filtered_signal) ** 2
@@ -1072,7 +1452,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 11. Moments spatiaux
+    # 11. MOMENTS SPATIAUX
     # --------------------------------------------------------
 
     first_moment, second_moment = (
@@ -1083,8 +1463,18 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 12. Analyse matricielle
+    # 12. ANALYSE MATRICIELLE
     # --------------------------------------------------------
+
+    if not isinstance(embedding_dimension, int):
+        raise ValueError(
+            "embedding_dimension doit être entier."
+        )
+
+    if embedding_dimension < 2:
+        raise ValueError(
+            "embedding_dimension doit être >= 2."
+        )
 
     dimension = min(
         embedding_dimension,
@@ -1101,7 +1491,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 13. Gel des tableaux
+    # 13. IMMUTABILITÉ DES TABLEAUX
     # --------------------------------------------------------
 
     frozen = {
@@ -1152,7 +1542,7 @@ def executer_modele_integre(
     )
 
     # --------------------------------------------------------
-    # 14. Export
+    # 14. EXPORT DES DEUX TABLEAUX
     # --------------------------------------------------------
 
     if output_path is not None:
@@ -1161,11 +1551,27 @@ def executer_modele_integre(
             output_path,
         )
 
+    if spectrum_path is not None:
+        export_matrix_spectrum_csv(
+            result,
+            spectrum_path,
+        )
+
+    # --------------------------------------------------------
+    # 15. GÉNÉRATION DU TABLEAU DE BORD
+    # --------------------------------------------------------
+
+    if plot_path is not None:
+        generate_dashboard(
+            result,
+            destination=plot_path,
+        )
+
     return result
 
 
 # ============================================================
-# RAPPORT
+# RAPPORT SYNTHÉTIQUE
 # ============================================================
 
 def afficher_rapport(result):
@@ -1174,7 +1580,7 @@ def afficher_rapport(result):
 
     print("=" * 76)
     print("AXIOMS BASE LABS")
-    print("SHERBROOKE EHD MASTER SYSTEM — VERSION 3.0")
+    print("SHERBROOKE EHD MASTER SYSTEM — VERSION 3.1")
     print("=" * 76)
 
     print("\n1. DOMAINE SPATIAL")
@@ -1288,17 +1694,9 @@ def afficher_rapport(result):
 
     print("\n6. STATUT")
 
-    print(
-        "Scénario : SYNTHÉTIQUE"
-    )
-
-    print(
-        "Calibration terrain : NON EFFECTUÉE"
-    )
-
-    print(
-        "Validation EHD complète : NON EFFECTUÉE"
-    )
+    print("Scénario : SYNTHÉTIQUE")
+    print("Calibration terrain : NON EFFECTUÉE")
+    print("Validation EHD complète : NON EFFECTUÉE")
 
     print("=" * 76)
 
@@ -1315,7 +1713,30 @@ if __name__ == "__main__":
         advection_velocity=10.0,
         diagnostic_cutoff_length=10.0,
         seed=42,
-        output_path="results/sherbrooke_ehd_master_results.csv",
+        embedding_dimension=16,
+        output_path=(
+            "results/sherbrooke_ehd_master_results.csv"
+        ),
+        spectrum_path=(
+            "results/sherbrooke_ehd_master_spectrum.csv"
+        ),
+        plot_path=(
+            "results/sherbrooke_ehd_master_dashboard.png"
+        ),
     )
 
     afficher_rapport(result)
+
+    print("\nFICHIERS PRODUITS")
+    print(
+        "CSV spatial : "
+        "results/sherbrooke_ehd_master_results.csv"
+    )
+    print(
+        "CSV spectral : "
+        "results/sherbrooke_ehd_master_spectrum.csv"
+    )
+    print(
+        "Tableau de bord : "
+        "results/sherbrooke_ehd_master_dashboard.png"
+    )
