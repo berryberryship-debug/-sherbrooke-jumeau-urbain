@@ -548,6 +548,7 @@ class JumeauUrbainSherbrooke:
         self.f_relax = np.zeros(self.nx, dtype=float)
         self.rho_c = np.zeros(self.nx, dtype=float)
         self.E = np.zeros(self.nx, dtype=float)
+        self.f_totale = np.zeros(self.nx, dtype=float)
 
         # Stabilité thermique atmosphérique
         self.N2 = 0.0
@@ -770,53 +771,7 @@ class JumeauUrbainSherbrooke:
         else:
             f_ac_axiale_1d = np.zeros(self.nx, dtype=float)
 
-        K = self.diffusivite_turbulente()
-        dt_total = 0.01
-
-        vmax = max(
-            float(np.max(np.abs(self.u_vent))),
-            1.0e-12
-        )
-        kmax = max(
-            float(np.max(K)),
-            1.0e-12
-        )
-
-        dt_adv = 0.45 * dx / vmax
-        dt_diff = 0.40 * dx**2 / (2.0 * kmax)
-        dt_stable = min(dt_total, dt_adv, dt_diff)
-
-        n_steps = max(
-            1,
-            int(np.ceil(dt_total / dt_stable))
-        )
-        dt = dt_total / n_steps
-
-        rho_air_loc = self.rho_acoustique
-
-        if rho_air_loc <= 0.0 or not np.isfinite(rho_air_loc):
-            raise ValueError(
-                "La masse volumique de l'air doit être positive et finie."
-            )
-
-        for _ in range(n_steps):
-
-            du = np.gradient(self.u_vent, dx)
-            d2u = np.gradient(du, dx)
-
-            force_totale = self.f_relax + f_ac_axiale_1d
-
-            acceleration = (
-                -self.u_vent * du
-                + force_totale / rho_air_loc
-                + K * d2u
-            )
-
-            self.u_vent += acceleration * dt
-            self.u_vent = np.maximum(self.u_vent, 0.0)
-
-            self.u_vent[0] = 1.5
-            self.u_vent[-1] = self.u_vent[-2]
+        self.f_totale = self.f_relax + f_ac_axiale_1d
 
         fl = np.abs(self.f_relax - self.f_relax.mean())
         p = fl / (fl.sum() + 1.0e-30)
@@ -837,6 +792,61 @@ class JumeauUrbainSherbrooke:
         self.phenom.indice_bien_etre = float(
             np.clip(self.phenom.indice_bien_etre, 0.0, 1.0)
         )
+
+    def integrer_vent(self, duree: float) -> None:
+        if not np.isfinite(duree) or duree < 0.0:
+            raise ValueError("La durée doit être finie et positive ou nulle.")
+
+        if duree == 0.0:
+            return
+
+        if self.f_totale.shape != (self.nx,):
+            raise ValueError("Dimension invalide pour f_totale.")
+
+        if not np.all(np.isfinite(self.f_totale)):
+            raise ValueError("f_totale contient des valeurs non finies.")
+
+        if not np.isfinite(self.rho_acoustique) or self.rho_acoustique <= 0.0:
+            raise ValueError("La masse volumique acoustique doit être positive.")
+
+        dx = self.dx
+        K = self.diffusivite_turbulente()
+        u = self.u_vent.copy()
+        t = 0.0
+
+        while t < duree:
+            denominateur = (
+                max(float(np.max(u)), 1e-12) / dx
+                + 2.0 * float(np.max(K)) / dx**2
+            )
+
+            dt = min(
+                0.8 / max(denominateur, 1e-12),
+                duree - t
+            )
+
+            adv = -u[1:-1] * (u[1:-1] - u[:-2]) / dx
+
+            dif = (
+                K[1:-1]
+                * (u[2:] - 2.0 * u[1:-1] + u[:-2])
+                / dx**2
+            )
+
+            acceleration = self.f_totale[1:-1] / self.rho_acoustique
+
+            u[1:-1] += dt * (adv + dif + acceleration)
+
+            if not np.all(np.isfinite(u)):
+                raise FloatingPointError("Instabilité numérique dans le vent.")
+
+            u = np.maximum(u, 0.0)
+            u[0] = 1.5
+            u[-1] = u[-2]
+
+            t += dt
+
+        self.u_vent = u
 
     # ------------------------------------------------------------------
     # TRANSPORT IONIQUE
@@ -1305,7 +1315,7 @@ class JumeauUrbainSherbrooke:
             + 4.6151
         )
 
-        h_molaire = 10.0**C * h * pr
+        h_molaire = 100.0 * h * 10.0**C / pr
 
         fr_o = pr * (
             24.0
@@ -1854,8 +1864,25 @@ class JumeauUrbainSherbrooke:
             inclure_force_eckart=self.acoustique.coupler_au_vent
         )
 
-        self.integrer_ions(duree_ions)
-        self.integrer_pollution(duree_pollution)
+        if not np.isfinite(duree_ions) or duree_ions < 0.0:
+            raise ValueError("duree_ions doit être finie et positive ou nulle.")
+
+        if not np.isfinite(duree_pollution) or duree_pollution < 0.0:
+            raise ValueError("duree_pollution doit être finie et positive ou nulle.")
+
+        if not np.isclose(duree_ions, duree_pollution):
+            raise ValueError("Les deux durées doivent être égales.")
+
+        t = 0.0
+
+        while t < duree_ions:
+            bloc = min(10.0, duree_ions - t)
+
+            self.integrer_vent(bloc)
+            self.integrer_ions(bloc)
+            self.integrer_pollution(bloc)
+
+            t += bloc
 
         self.actualiser_precurseur()
 
