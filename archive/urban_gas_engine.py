@@ -2,21 +2,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AXIOMS BASE LABS — UrbanGasEngine (v3 consolidée)
-Module : Modélisation phénoménologique couplée statique/thermique
+AXIOMS BASE LABS — UrbanGasEngine (v4 — extension dissipative)
+Module : Modélisation électrostatique, thermique et thermodynamique
 Auteur : Xioranne Lessard
 
-Modèle :
+EXTENSION INSPIRÉE DE PRIGOGINE
+-------------------------------
+Le moteur est traité comme un système ouvert hors équilibre.
+
+Variables :
+    sigma : densité surfacique de charge (C/m², si calibrée)
+
+Évolution :
     d_sigma/dt = kappa * N * rho - lambda_decay * sigma
 
-La relaxation est intégrée analytiquement pour des entrées constantes
-sur chaque pas de temps.
+Énergie électrostatique surfacique :
+    W_sigma = sigma² / (2 * C_areal)
 
-ATTENTION :
-- Les unités de kappa, N et rho doivent être précisées expérimentalement.
-- Le champ E_tribo utilise une approximation géométrique paramétrable.
-- L'observable S est une signature phénoménologique, non une grandeur
-  physique dimensionnellement établie.
+Dissipation associée à la relaxation :
+    P_diss = lambda_decay * sigma² / C_areal
+
+Production interne d'entropie :
+    Pi = P_diss / T
+
+Bilan d'entropie :
+    dS/dt = Pi + J_S
+
+où J_S représente le flux d'entropie net entrant dans le système.
+
+IMPORTANT :
+- C_areal doit être calibrée expérimentalement.
+- Les unités de kappa, N et rho doivent être établies.
+- L'entropie calculée ici concerne le mécanisme de relaxation
+  électrique représenté, pas l'ensemble de l'atmosphère.
+- Le modèle ne démontre pas une structure dissipative au sens
+  expérimental de Prigogine.
 """
 
 from __future__ import annotations
@@ -51,17 +71,27 @@ class UrbanResult:
     energy_density: float
     observable_s: float
 
+    charge_energy_areal: float
+    dissipation_power_areal: float
+    entropy_production_rate: float
+    entropy_flow_rate: float
+    entropy_balance_rate: float
+
+    cumulative_entropy_production: float
+    cumulative_entropy_exchange: float
+    cumulative_entropy_change: float
+
 
 class UrbanGasEngine:
     """
-    Moteur électrostatique phénoménologique.
+    Moteur électrostatique ouvert avec relaxation dissipative.
+
+    C_areal :
+        Capacité électrique surfacique en F/m², si sigma est
+        effectivement exprimée en C/m².
 
     field_geometry_factor :
-        Facteur représentant l'approximation géométrique du champ.
-        La valeur 1.0 conserve la convention historique :
-            E_tribo = sigma / epsilon_0
-
-        Ce facteur ne constitue pas une géométrie universelle.
+        Approximation géométrique paramétrable du champ.
     """
 
     def __init__(
@@ -72,6 +102,7 @@ class UrbanGasEngine:
         kappa: float = 0.05,
         lambda_decay: float = 0.02,
         field_geometry_factor: float = 1.0,
+        C_areal: float = 1.0,
     ) -> None:
 
         parameters = {
@@ -81,6 +112,7 @@ class UrbanGasEngine:
             "kappa": kappa,
             "lambda_decay": lambda_decay,
             "field_geometry_factor": field_geometry_factor,
+            "C_areal": C_areal,
         }
 
         for name, value in parameters.items():
@@ -97,17 +129,25 @@ class UrbanGasEngine:
                 "field_geometry_factor doit être positif ou nul."
             )
 
+        if C_areal <= 0:
+            raise ValueError("C_areal doit être strictement positif.")
+
         self.k1 = float(k1)
         self.k2 = float(k2)
         self.alpha = float(alpha)
         self.kappa = float(kappa)
         self.lambda_decay = float(lambda_decay)
         self.field_geometry_factor = float(field_geometry_factor)
+        self.C_areal = float(C_areal)
 
         self.sigma = 0.0
 
+        # Variables cumulatives du bilan d'entropie.
+        self.cumulative_entropy_production = 0.0
+        self.cumulative_entropy_exchange = 0.0
+
     def get_stationary_sigma(self, N: float, rho: float) -> float:
-        """Calcule l'équilibre stationnaire de sigma."""
+        """Équilibre stationnaire pour des entrées constantes."""
 
         _valider_fini("N", N)
         _valider_fini("rho", rho)
@@ -120,6 +160,42 @@ class UrbanGasEngine:
             / self.lambda_decay
         )
 
+    def _integrated_sigma_squared(
+        self,
+        sigma_initial: float,
+        sigma_inf: float,
+        dt: float,
+    ) -> float:
+        """
+        Intégrale analytique de sigma(t)² sur un pas.
+
+        sigma(t) = sigma_inf + delta * exp(-lambda*t)
+
+        Cette intégration évite d'estimer la dissipation uniquement
+        à partir de la valeur finale de sigma.
+        """
+
+        delta = sigma_initial - sigma_inf
+        lam = self.lambda_decay
+
+        one_minus_exp = -math.expm1(-lam * dt)
+        one_minus_exp2 = -math.expm1(-2.0 * lam * dt)
+
+        term1 = sigma_inf**2 * dt
+
+        term2 = (
+            2.0 * sigma_inf * delta
+            * one_minus_exp / lam
+        )
+
+        term3 = (
+            delta**2
+            * one_minus_exp2
+            / (2.0 * lam)
+        )
+
+        return term1 + term2 + term3
+
     def update(
         self,
         N: float,
@@ -129,6 +205,8 @@ class UrbanGasEngine:
         U: float,
         dt: float = 1.0,
         time: float = 0.0,
+        temperature_K: float = 293.15,
+        entropy_flow_rate: float = 0.0,
     ) -> UrbanResult:
 
         inputs = {
@@ -139,6 +217,8 @@ class UrbanGasEngine:
             "U": U,
             "dt": dt,
             "time": time,
+            "temperature_K": temperature_K,
+            "entropy_flow_rate": entropy_flow_rate,
         }
 
         for name, value in inputs.items():
@@ -147,21 +227,28 @@ class UrbanGasEngine:
         if dt <= 0:
             raise ValueError("dt doit être strictement positif.")
 
+        if temperature_K <= 0:
+            raise ValueError("temperature_K doit être positive.")
+
         if N < 0 or rho < 0:
             raise ValueError("N et rho doivent être positifs ou nuls.")
 
-        sigma_inf = self.get_stationary_sigma(N, rho)
+        # ---------------------------------------------------------
+        # 1. RELAXATION ÉLECTROSTATIQUE
+        # ---------------------------------------------------------
 
-        # Solution analytique exacte pour des entrées constantes :
-        # sigma(t+dt) = sigma_inf
-        #             + (sigma(t)-sigma_inf)*exp(-lambda*dt)
+        sigma_initial = self.sigma
+        sigma_inf = self.get_stationary_sigma(N, rho)
 
         exponent = -self.lambda_decay * dt
         relaxation = -math.expm1(exponent)
 
         self.sigma += (sigma_inf - self.sigma) * relaxation
 
-        # Approximation géométrique explicite du champ.
+        # ---------------------------------------------------------
+        # 2. CHAMP ÉLECTRIQUE
+        # ---------------------------------------------------------
+
         e_tribo = (
             self.field_geometry_factor
             * self.sigma
@@ -170,17 +257,90 @@ class UrbanGasEngine:
 
         e_total = E_ext + e_tribo
 
-        # Densité énergétique électrostatique dans l'approximation epsilon_0.
         energy_density = 0.5 * EPSILON_0 * e_total**2
 
-        # Signature environnementale phénoménologique.
+        # ---------------------------------------------------------
+        # 3. ÉNERGIE ÉLECTROSTATIQUE STOCKÉE
+        # ---------------------------------------------------------
+
+        charge_energy_areal = (
+            self.sigma**2 / (2.0 * self.C_areal)
+        )
+
+        # ---------------------------------------------------------
+        # 4. DISSIPATION DE LA RELAXATION
+        # ---------------------------------------------------------
+
+        integral_sigma_squared = self._integrated_sigma_squared(
+            sigma_initial,
+            sigma_inf,
+            dt,
+        )
+
+        dissipated_energy_areal = (
+            self.lambda_decay
+            * integral_sigma_squared
+            / self.C_areal
+        )
+
+        # Puissance moyenne dissipée pendant le pas.
+        dissipation_power_areal = (
+            dissipated_energy_areal / dt
+        )
+
+        # ---------------------------------------------------------
+        # 5. PRODUCTION INTERNE D'ENTROPIE
+        # ---------------------------------------------------------
+
+        entropy_production_rate = (
+            dissipation_power_areal / temperature_K
+        )
+
+        # L'entropie produite sur le pas est intégrée.
+        entropy_production_increment = (
+            dissipated_energy_areal / temperature_K
+        )
+
+        # ---------------------------------------------------------
+        # 6. SYSTÈME OUVERT : FLUX D'ENTROPIE
+        # ---------------------------------------------------------
+
+        # Convention :
+        # flux positif = entropie entrant dans le système.
+        entropy_exchange_increment = (
+            entropy_flow_rate * dt
+        )
+
+        entropy_balance_rate = (
+            entropy_production_rate + entropy_flow_rate
+        )
+
+        self.cumulative_entropy_production += (
+            entropy_production_increment
+        )
+
+        self.cumulative_entropy_exchange += (
+            entropy_exchange_increment
+        )
+
+        cumulative_entropy_change = (
+            self.cumulative_entropy_production
+            + self.cumulative_entropy_exchange
+        )
+
+        # ---------------------------------------------------------
+        # 7. SIGNATURE ENVIRONNEMENTALE HISTORIQUE
+        # ---------------------------------------------------------
+
         env_factor = (
             self.k1 * N**2
             + self.k2 * delta_T
             + rho * U
         )
 
-        observable_s = self.alpha * env_factor * energy_density
+        observable_s = (
+            self.alpha * env_factor * energy_density
+        )
 
         result_values = (
             self.sigma,
@@ -188,11 +348,21 @@ class UrbanGasEngine:
             e_total,
             energy_density,
             observable_s,
+            charge_energy_areal,
+            dissipated_energy_areal,
+            entropy_production_rate,
+            entropy_balance_rate,
+            cumulative_entropy_change,
         )
 
         if not all(math.isfinite(value) for value in result_values):
             raise ArithmeticError(
                 "Une valeur non finie a été produite par le modèle."
+            )
+
+        if dissipated_energy_areal < -1e-12:
+            raise ArithmeticError(
+                "La dissipation calculée est négative."
             )
 
         return UrbanResult(
@@ -202,6 +372,18 @@ class UrbanGasEngine:
             e_total=e_total,
             energy_density=energy_density,
             observable_s=observable_s,
+            charge_energy_areal=charge_energy_areal,
+            dissipation_power_areal=dissipation_power_areal,
+            entropy_production_rate=entropy_production_rate,
+            entropy_flow_rate=entropy_flow_rate,
+            entropy_balance_rate=entropy_balance_rate,
+            cumulative_entropy_production=(
+                self.cumulative_entropy_production
+            ),
+            cumulative_entropy_exchange=(
+                self.cumulative_entropy_exchange
+            ),
+            cumulative_entropy_change=cumulative_entropy_change,
         )
 
 
@@ -229,6 +411,8 @@ def run_simulation(
         "rho": 0.6,
         "U": 0.9,
         "E_ext": 150.0,
+        "temperature_K": 293.15,
+        "entropy_flow_rate": 0.0,
     }
 
     target_sigma = engine.get_stationary_sigma(
@@ -238,13 +422,12 @@ def run_simulation(
 
     print(
         "Convergence attendue vers Sigma théorique "
-        f"= {target_sigma:.6g} (unité dépendant des paramètres)"
+        f"= {target_sigma:.6g}"
     )
 
     history: list[UrbanResult] = []
     elapsed = 0.0
 
-    # Le dernier pas est ajusté pour atteindre exactement la durée demandée.
     tolerance = max(1e-12, duration_sec * 1e-12)
 
     while elapsed < duration_sec - tolerance:
@@ -284,63 +467,74 @@ def plot_results(
 ) -> Path:
 
     if not history:
-        raise ValueError(
-            "Impossible de tracer un historique vide."
-        )
+        raise ValueError("Historique vide.")
 
     _valider_fini("target_sigma", target_sigma)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    times = [result.time for result in history]
-    sigmas = [result.sigma for result in history]
-    observables = [result.observable_s for result in history]
+    times = [r.time for r in history]
 
-    fig, ax1 = plt.subplots(figsize=(10, 6))
+    sigmas = [r.sigma for r in history]
+    powers = [r.dissipation_power_areal for r in history]
+    entropy = [r.cumulative_entropy_production for r in history]
+    observables = [r.observable_s for r in history]
+
+    fig, axes = plt.subplots(
+        3,
+        1,
+        figsize=(10, 11),
+        sharex=True,
+    )
 
     try:
-        line1 = ax1.plot(
+        # Charge et observable historique.
+        axes[0].plot(
             times,
             sigmas,
             linewidth=2,
-            label="Charge Sigma",
-        )[0]
+            label="Charge sigma",
+        )
 
-        line2 = ax1.axhline(
+        axes[0].axhline(
             target_sigma,
             linestyle=":",
-            label=f"Asymptote théorique ({target_sigma:.4g})",
+            label="Équilibre stationnaire",
         )
 
-        ax1.set_xlabel("Temps (s)")
-        ax1.set_ylabel("Sigma (unité du modèle)")
-        ax1.grid(True, alpha=0.3)
+        axes[0].set_ylabel("Sigma (unité du modèle)")
+        axes[0].legend()
+        axes[0].grid(True, alpha=0.3)
 
-        ax2 = ax1.twinx()
-
-        line3 = ax2.plot(
+        # Puissance dissipée.
+        axes[1].plot(
             times,
-            observables,
-            linestyle="--",
+            powers,
             linewidth=2,
-            label="Signature S",
-        )[0]
-
-        ax2.set_ylabel("Observable S (unité non établie)")
-
-        ax1.legend(
-            [line1, line2, line3],
-            [
-                "Charge Sigma",
-                f"Asymptote théorique ({target_sigma:.4g})",
-                "Signature S",
-            ],
-            loc="upper left",
+            label="Dissipation moyenne",
         )
+
+        axes[1].set_ylabel("Puissance (W/m²)")
+        axes[1].legend()
+        axes[1].grid(True, alpha=0.3)
+
+        # Entropie produite cumulée.
+        axes[2].plot(
+            times,
+            entropy,
+            linewidth=2,
+            label="Production interne cumulée",
+        )
+
+        axes[2].set_xlabel("Temps (s)")
+        axes[2].set_ylabel("Entropie (J/m²/K)")
+        axes[2].legend()
+        axes[2].grid(True, alpha=0.3)
 
         fig.suptitle(
-            "Évolution du couplage électrostatique urbain"
+            "UrbanGasEngine — dynamique électrostatique et dissipation"
         )
+
         fig.tight_layout()
 
         png_path = OUTPUT_DIR / "urban_analysis.png"
@@ -372,11 +566,28 @@ def main() -> None:
         print(
             f"t={result.time:5.1f} s | "
             f"sigma={result.sigma:.6g} | "
-            f"E_tribo={result.e_tribo:.3e} V/m | "
-            f"S={result.observable_s:.3e}"
+            f"E={result.e_total:.3e} V/m | "
+            f"P_diss={result.dissipation_power_areal:.3e} W/m² | "
+            f"Pi={result.entropy_production_rate:.3e} W/(m² K)"
         )
 
-    print(f"\nCSV exporté    : {csv_path}")
+    final = history[-1]
+
+    print("\nBilan thermodynamique :")
+    print(
+        "Production interne cumulée : "
+        f"{final.cumulative_entropy_production:.6e} J/(m² K)"
+    )
+    print(
+        "Échange avec l'extérieur : "
+        f"{final.cumulative_entropy_exchange:.6e} J/(m² K)"
+    )
+    print(
+        "Variation totale du bilan : "
+        f"{final.cumulative_entropy_change:.6e} J/(m² K)"
+    )
+
+    print(f"\nCSV exporté : {csv_path}")
     print(f"Figure exportée : {png_path}")
 
 
