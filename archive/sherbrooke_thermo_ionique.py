@@ -1,128 +1,452 @@
+
 from __future__ import annotations
 
-import matplotlib
-matplotlib.use('Agg')
-import numpy as np
-import matplotlib.pyplot as plt
 import os
-import warnings
+from typing import Dict, Any
 
-warnings.filterwarnings("ignore", category=RuntimeWarning)
+import matplotlib
+matplotlib.use("Agg")
 
-# ============================================================================
-# MOTEUR MULTIPHYSIQUE SUPRÊME : PRESSION, POUSSIÈRE, IONS & INFRAROUGES (SOLEIL)
-# ============================================================================
+import matplotlib.pyplot as plt
+import numpy as np
 
-def simuler_thermodynamique_urbaine():
+
+# ============================================================
+# AXIOMS BASE LABS
+# SHERBROOKE — THERMO-IONIQUE
+#
+# Modèle 2D exploratoire :
+# - perturbation de pression émise par une source mobile ;
+# - propagation de cette perturbation en avant ;
+# - vitesse de fluide induite par le gradient de pression ;
+# - champ thermique imposé ;
+# - transport d'une concentration ionique passive.
+#
+# Ce modèle ne simule pas un véhicule réel ni une rue
+# géométriquement relevée.
+# ============================================================
+
+PARAMETERS = {
+    "air_density": 1.204,
+    "air_gamma": 1.4,
+    "air_gas_constant": 287.05,
+    "temperature_reference": 293.15,
+    "ion_diffusion": 1.0e-5,
+    "ion_background": 100.0,
+    "vehicle_speed": 0.8,
+    "vehicle_source_amplitude": 3.0,
+    "vehicle_source_width": 2.0,
+    "thermal_diffusivity": 0.2,
+    "thermal_amplitude": 15.0,
+    "thermal_width": 15.0,
+    "ion_sink_coefficient": 0.015,
+}
+
+
+class UrbanThermoIonModel:
+
+    def __init__(
+        self,
+        nx: int = 150,
+        ny: int = 60,
+        length: float = 300.0,
+        width: float = 60.0,
+        dt: float = 0.01,
+        steps: int = 1000,
+    ) -> None:
+
+        if nx < 5 or ny < 5:
+            raise ValueError("Grille trop petite.")
+
+        if dt <= 0.0 or steps < 1:
+            raise ValueError("dt et steps doivent être positifs.")
+
+        self.nx = nx
+        self.ny = ny
+        self.dt = dt
+        self.steps = steps
+
+        self.x = np.linspace(0.0, length, nx)
+        self.y = np.linspace(-width / 2.0, width / 2.0, ny)
+
+        self.dx = float(self.x[1] - self.x[0])
+        self.dy = float(self.y[1] - self.y[0])
+
+        self.X, self.Y = np.meshgrid(
+            self.x,
+            self.y,
+            indexing="ij",
+        )
+
+        self.rho_air = PARAMETERS["air_density"]
+
+        # Température ambiante imposée.
+        # Elle représente un profil de scénario, pas une mesure IR.
+        self.temperature = (
+            PARAMETERS["temperature_reference"]
+            + PARAMETERS["thermal_amplitude"]
+            * np.exp(
+                -(self.Y**2)
+                / (2.0 * PARAMETERS["thermal_width"]**2)
+            )
+        )
+
+        self.sound_speed = np.sqrt(
+            PARAMETERS["air_gamma"]
+            * PARAMETERS["air_gas_constant"]
+            * self.temperature
+        )
+
+        self.pressure = np.zeros((nx, ny), dtype=float)
+        self.pressure_previous = np.zeros_like(self.pressure)
+
+        self.u = np.zeros_like(self.pressure)
+        self.v = np.zeros_like(self.pressure)
+
+        self.ions = np.full(
+            (nx, ny),
+            PARAMETERS["ion_background"],
+            dtype=float,
+        )
+
+        self.particles = np.zeros_like(self.pressure)
+
+        self.vehicle_x = 20.0
+        self.vehicle_y = 0.0
+        self.vehicle_speed = PARAMETERS["vehicle_speed"]
+
+        self.time = 0.0
+
+        self._check_cfl()
+
+    def _check_cfl(self) -> None:
+
+        c_max = float(np.max(self.sound_speed))
+
+        courant = c_max * self.dt * np.sqrt(
+            1.0 / self.dx**2
+            + 1.0 / self.dy**2
+        )
+
+        if courant >= 1.0:
+            raise ValueError(
+                f"CFL instable : {courant:.4f}. "
+                "Réduire dt ou augmenter la résolution spatiale."
+            )
+
+    def gradient(
+        self,
+        field: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+
+        return np.gradient(
+            field,
+            self.dx,
+            self.dy,
+            edge_order=2,
+        )
+
+    def laplacian(
+        self,
+        field: np.ndarray,
+    ) -> np.ndarray:
+
+        d2x = (
+            np.roll(field, -1, axis=0)
+            - 2.0 * field
+            + np.roll(field, 1, axis=0)
+        ) / self.dx**2
+
+        d2y = (
+            np.roll(field, -1, axis=1)
+            - 2.0 * field
+            + np.roll(field, 1, axis=1)
+        ) / self.dy**2
+
+        return d2x + d2y
+
+    def vehicle_source(self) -> np.ndarray:
+
+        width = PARAMETERS["vehicle_source_width"]
+
+        distance_squared = (
+            (self.X - self.vehicle_x)**2
+            + (self.Y - self.vehicle_y)**2
+        )
+
+        source = (
+            PARAMETERS["vehicle_source_amplitude"]
+            * np.exp(
+                -distance_squared / (2.0 * width**2)
+            )
+        )
+
+        return source
+
+    def update_pressure(self) -> None:
+
+        c2 = self.sound_speed**2
+
+        source = self.vehicle_source()
+
+        # Équation d'onde acoustique avec source mobile.
+        #
+        # La source est une représentation paramétrique de la
+        # perturbation mécanique associée au véhicule.
+        # Elle n'est pas une mesure de sa signature acoustique.
+
+        lap = self.laplacian(self.pressure)
+
+        pressure_next = (
+            2.0 * self.pressure
+            - self.pressure_previous
+            + c2 * self.dt**2 * lap
+            + source * self.dt**2
+        )
+
+        # Amortissement numérique faible.
+        pressure_next *= 0.999
+
+        self.pressure_previous = self.pressure.copy()
+        self.pressure = pressure_next
+
+    def update_air_velocity(self) -> None:
+
+        grad_px, grad_py = self.gradient(self.pressure)
+
+        # Équation de quantité de mouvement linéarisée :
+        # rho * du/dt = -grad(p)
+        self.u += (
+            -grad_px / self.rho_air
+        ) * self.dt
+
+        self.v += (
+            -grad_py / self.rho_air
+        ) * self.dt
+
+    def update_ions(self) -> None:
+
+        grad_nx, grad_ny = self.gradient(self.ions)
+
+        div_u_n = (
+            np.gradient(
+                self.u * self.ions,
+                self.dx,
+                axis=0,
+                edge_order=2,
+            )
+            +
+            np.gradient(
+                self.v * self.ions,
+                self.dy,
+                axis=1,
+                edge_order=2,
+            )
+        )
+
+        diffusion = (
+            PARAMETERS["ion_diffusion"]
+            * self.laplacian(self.ions)
+        )
+
+        # Transport passif dans le champ de vitesse calculé.
+        # Le modèle ne sépare pas encore n+ et n-.
+        self.ions += self.dt * (
+            -div_u_n + diffusion
+        )
+
+        self.ions = np.maximum(self.ions, 0.0)
+
+    def update_particles(self) -> None:
+
+        # Concentration illustrative de particules.
+        # Pas de granulométrie ni de chimie détaillée.
+        source = self.vehicle_source()
+
+        self.particles += (
+            0.02 * source * self.dt
+        )
+
+        self.particles *= np.exp(
+            -0.02 * self.dt
+        )
+
+    def move_vehicle(self) -> None:
+
+        self.vehicle_x += (
+            self.vehicle_speed * self.dt
+        )
+
+    def step(self) -> Dict[str, Any]:
+
+        self.update_pressure()
+        self.update_air_velocity()
+        self.update_ions()
+        self.update_particles()
+
+        self.move_vehicle()
+        self.time += self.dt
+
+        return {
+            "time": self.time,
+            "vehicle_x": self.vehicle_x,
+            "pressure": self.pressure.copy(),
+            "u": self.u.copy(),
+            "v": self.v.copy(),
+            "speed": np.sqrt(self.u**2 + self.v**2),
+            "ions": self.ions.copy(),
+            "particles": self.particles.copy(),
+            "temperature": self.temperature.copy(),
+        }
+
+    def run(self) -> Dict[str, Any]:
+
+        history = []
+
+        for index in range(self.steps):
+
+            state = self.step()
+
+            if index % 100 == 0:
+                print(
+                    f"Étape {index:04d} | "
+                    f"t = {state['time']:.3f} s | "
+                    f"x véhicule = {state['vehicle_x']:.2f} m | "
+                    f"pression max = "
+                    f"{np.max(np.abs(state['pressure'])):.6e}"
+                )
+
+            history.append(state)
+
+        return {
+            "final": history[-1],
+            "history": history,
+            "x": self.x,
+            "y": self.y,
+        }
+
+
+def save_results(
+    model: UrbanThermoIonModel,
+    results: Dict[str, Any],
+    filepath: str,
+) -> None:
+
+    final = results["final"]
+
+    extent = [
+        model.x[0],
+        model.x[-1],
+        model.y[0],
+        model.y[-1],
+    ]
+
+    fig, axes = plt.subplots(
+        4,
+        1,
+        figsize=(12, 14),
+    )
+
+    plots = [
+        (
+            final["temperature"],
+            "1. Profil thermique imposé",
+            "Température (K)",
+            "inferno",
+        ),
+        (
+            final["pressure"],
+            "2. Perturbation de pression",
+            "Pression relative (unités du modèle)",
+            "seismic",
+        ),
+        (
+            final["speed"],
+            "3. Vitesse induite de l'air",
+            "m/s",
+            "viridis",
+        ),
+        (
+            final["ions"],
+            "4. Concentration ionique passive",
+            "Unités de concentration du modèle",
+            "plasma",
+        ),
+    ]
+
+    for ax, (field, title, label, cmap) in zip(axes, plots):
+
+        im = ax.imshow(
+            field.T,
+            extent=extent,
+            origin="lower",
+            aspect="auto",
+            cmap=cmap,
+        )
+
+        ax.set_title(title)
+        ax.set_ylabel("Largeur de rue (m)")
+        ax.set_xlabel("Longueur de rue (m)")
+
+        fig.colorbar(
+            im,
+            ax=ax,
+            label=label,
+        )
+
+        ax.axvline(
+            final["vehicle_x"],
+            color="white",
+            linestyle="--",
+            linewidth=1.0,
+            label="Position du véhicule",
+        )
+
+        ax.legend(loc="upper right")
+
+    fig.suptitle(
+        "Sherbrooke — perturbation précurseur et transport thermo-ionique"
+    )
+
+    plt.tight_layout()
+    plt.savefig(filepath, dpi=250)
+    plt.close(fig)
+
+
+def simuler_thermodynamique_urbaine() -> Dict[str, Any]:
+
     print("=" * 75)
-    print("SIMULATION : COUPLAGE THERMIQUE (IR SOLEIL) + PISTON + IONS")
+    print("SHERBROOKE — PERTURBATION DE PRESSION ET TRANSPORT IONIQUE")
     print("=" * 75)
 
-    nx, ny = 150, 60
-    X, Y = np.meshgrid(np.linspace(0, 300, nx), np.linspace(-30, 30, ny), indexing='ij')
-    
-    # Champs physiques
-    P = np.zeros((nx, ny))            # Pression (Onde acoustique)
-    P_prev = np.zeros((nx, ny))
-    ions = np.ones((nx, ny)) * 100.0    # Densité ionique
-    poussiere = np.zeros((nx, ny))      # Sillage de poussière
-    
-    # 1. CHAMP THERMIQUE (Infrarouges / Asphalte)
-    # L'asphalte au centre de la rue absorbe les IR et crée un dôme thermique de basse-densité
-    temperature = 20.0 + 15.0 * np.exp(-((Y)**2) / (2 * 15**2)) # Plus chaud au centre (sol)
-    
-    dt = 0.1
-    cfl = 0.35
-    voiture_x = 20.0
-    vitesse = 0.8
-    
-    print(" -> Radiations infrarouges, ascendance thermique et flux actifs...")
-    
-    etapes = 100
-    for etape in range(etapes):
-        pos_x = int(voiture_x + etape * vitesse)
-        pos_y = ny // 2
-        
-        if pos_x < nx - 3:
-            # Piston mécanique du véhicule
-            P[pos_x, pos_y] += 3.0
-            poussiere[pos_x-3:pos_x, pos_y-2:pos_y+3] += 8.0
-            
-        # Résolution de l'onde de pression acoustique
-        lap_P = (np.roll(P, 1, axis=0) + np.roll(P, -1, axis=0) +
-                 np.roll(P, 1, axis=1) + np.roll(P, -1, axis=1) - 4 * P)
-        P_next = 2 * P - P_prev + cfl * lap_P
-        P_next -= 0.04 * P_next
-        P_prev = P.copy()
-        P = P_next.copy()
-        
-        # 2. FLUX THERMIQUE ET ARCHIMÈDE (Flottaison des gaz par les IR)
-        # Gradient de température engendre un vent vertical (ascendance thermique)
-        grad_T_y, grad_T_x = np.gradient(temperature)
-        
-        # Le vent total combine le gradient de pression horizontal (piston) et la flottaison thermique verticale
-        grad_Px, grad_Py = np.gradient(P)
-        u_x = -grad_Px * 2.5 - grad_T_x * 0.5
-        u_y = -grad_Py * 2.5 - grad_T_y * 1.2  # Ascension de l'air chaud vers les bords/hauts
-        
-        # Transport ionique par advection (Vent + Thermique) + Diffusion + Scavenging
-        grad_ion_x, grad_ion_y = np.gradient(ions)
-        advection = -(u_x * grad_ion_x + u_y * grad_ion_y)
-        
-        lap_ions = (np.roll(ions, 1, axis=0) + np.roll(ions, -1, axis=0) +
-                    np.roll(ions, 1, axis=1) + np.roll(ions, -1, axis=1) - 4 * ions)
-        diffusion = 0.2 * lap_ions
-        
-        # Neutralisation par la poussière soulevée
-        neutralisation = -0.015 * ions * poussiere
-        
-        ions += (advection + diffusion + neutralisation) * dt
-        poussiere -= 0.02 * poussiere * dt
-        poussiere = np.clip(poussiere, 0, None)
-        
-        if etape % 25 == 0:
-            print(f"    Étape {etape:03d} / {etapes} | Dynamique thermo-ionique en cours")
+    model = UrbanThermoIonModel(
+        nx=150,
+        ny=60,
+        dt=0.01,
+        steps=1000,
+    )
 
-    # Exportation graphique de la simulation complète
+    results = model.run()
+
     download_dir = "/sdcard/Download"
     os.makedirs(download_dir, exist_ok=True)
-    filepath = os.path.join(download_dir, "sherbrooke_thermo_ionique.png")
 
-    fig, axes = plt.subplots(4, 1, figsize=(10, 14))
-    
-    # 1. Thermique (Infrarouges / Asphalte)
-    im0 = axes[0].imshow(temperature.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='inferno')
-    axes[0].set_title("1. Rayonnement Infrarouge & Chaleur de l'Asphalte")
-    fig.colorbar(im0, ax=axes[0], label="Température (°C)")
-    
-    # 2. Pression (Piston)
-    im1 = axes[1].imshow(P.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='seismic', vmin=-1.5, vmax=1.5)
-    axes[1].set_title("2. Onde de Pression (Piston Urbain)")
-    fig.colorbar(im1, ax=axes[1], label="Surpression")
-    
-    # 3. Poussière
-    im2 = axes[2].imshow(poussiere.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='copper')
-    axes[2].set_title("3. Sillage Particulaire (Poussière)")
-    fig.colorbar(im2, ax=axes[2], label="Concentration")
-    
-    # 4. Ions (Impact global couplé)
-    im3 = axes[3].imshow(ions.T, extent=[X.min(), X.max(), Y.min(), Y.max()], origin='lower', cmap='plasma')
-    axes[3].set_title("4. Densité Ionique Finale (Thermique + Piston + Poussière)")
-    fig.colorbar(im3, ax=axes[3], label="Densité d'ions")
-    
-    pos_finale_x = X[int(voiture_x + (etapes-1) * vitesse), ny // 2]
-    for ax in axes:
-        ax.plot(pos_finale_x, 0, 'wo', markeredgecolor='k', markersize=7, label="Véhicule")
-        ax.set_ylabel("Largeur (m)")
-        ax.legend(loc="upper left", fontsize=8)
+    filepath = os.path.join(
+        download_dir,
+        "sherbrooke_thermo_ionique.png",
+    )
 
-    axes[3].set_xlabel("Longueur de la Rue (Est-Ouest en m)")
-    
-    plt.tight_layout()
-    plt.savefig(filepath, dpi=300)
-    plt.close()
-    
-    print(f"\n✓ Simulation thermo-ionique achevée. Fichier : {filepath}")
+    save_results(
+        model,
+        results,
+        filepath,
+    )
+
+    print("Simulation terminée.")
+    print("Image :", filepath)
+
+    return results
+
 
 if __name__ == "__main__":
     simuler_thermodynamique_urbaine()
